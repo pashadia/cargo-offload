@@ -55,12 +55,16 @@
             rustc = rustToolchain;
           };
           manifest = pkgs.lib.importTOML ./crates/cargo-offload/Cargo.toml;
-          # The tool starts these programs on this machine.
-          runtimePath = pkgs.lib.makeBinPath [
-            pkgs.git
-            pkgs.rsync
-            pkgs.openssh
-          ];
+          # The tool starts these programs on this machine. On macOS it keeps the system ssh:
+          # an SSH configuration written for it uses Apple's options (`UseKeychain`), which
+          # the OpenSSH of nixpkgs rejects, so every connection would fail.
+          runtimePath = pkgs.lib.makeBinPath (
+            [
+              pkgs.git
+              pkgs.rsync
+            ]
+            ++ pkgs.lib.optional (!pkgs.stdenv.hostPlatform.isDarwin) pkgs.openssh
+          );
         in
         {
           default = rustPlatform.buildRustPackage {
