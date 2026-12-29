@@ -241,7 +241,7 @@ The old `ws/<worktree key>/index` to `ws/<worktree key>/git/index` move is inten
 
 ## Cross-system use
 
-Version 1 supports a Linux client with a Linux host (D-025). macOS clients are a deferred follow-up with a gate: a macOS client to test on. See [Cross-system use](target-sync.md#cross-system-use).
+The target syncs for a Linux client with a Linux host (D-025). A macOS client can use a Linux host, and nothing comes back. The rest of macOS support is a deferred follow-up. See [Cross-system use](target-sync.md#cross-system-use).
 
 - A macOS client with a remote Mac, the same system, gets local binaries and `run`. The remote script then needs macOS support without Linux namespaces.
 - A macOS client with a Linux host gets `check`, `clippy`, `test`, `nextest`, and `cargo offload run-remote` (D-008 amendment). No target syncs, because the local machine cannot use Linux artifacts.

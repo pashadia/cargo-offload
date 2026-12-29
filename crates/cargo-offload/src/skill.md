@@ -63,8 +63,6 @@ The sources go as a git snapshot of the files on disk:
 
 For a synced command, the profile folders of the remote target (`debug/`, `release/`, ...), `doc/`, and the outputs sync into the local `target/` afterwards. `incremental/` does not sync. A target folder outside the worktree stays on the host. When the host has another system than this machine, the target stays on the host and `run` is refused. A lightweight command downloads none of this and leaves the local `target/` untouched, so the next local Cargo command can rebuild; its units still track for a later sync.
 
-`build` and `run` do not copy test units of an earlier remote test; pass `--sync-target` to copy the whole target.
-
 ## Environment
 
 - The local machine needs rsync 3.1.3 or later. A synced call checks it once before the target sync; an older version stops the sync with exit 74 and an error naming the found and required versions. A lightweight call runs no rsync and no such probe.

@@ -373,7 +373,7 @@ The check deletes only folders of the tool, so the floor cannot always hold. On 
 
 ## Cross-system use
 
-Version 1 supports a Linux client with a Linux host. Cross-system use is a deferred follow-up (D-025).
+The target syncs for a Linux client with a Linux host. A macOS client can use a Linux host, but nothing comes back to it. Copying results to a client of another system is a deferred follow-up (D-025).
 
 When the Nix system of the remote host differs from the system of the client, the client does not sync. After the output of Cargo, it prints one line that the target stays on the remote host. The script of such a call has no target report.
 

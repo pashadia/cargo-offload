@@ -17,16 +17,16 @@ The tool works in a terminal and in an agent or script. `cargo offload skill` pr
 Install the flake package with Nix:
 
 ```sh
-nix profile install github:patrickjeremic/cargo-offload
+nix profile install github:pashadia/cargo-offload
 ```
 
-The package wraps the binary so that it finds `git`, `rsync`, and `ssh`.
+The package wraps the binary so that it finds `git`, `rsync`, and `ssh`. On macOS it uses the `ssh` of the system.
 
 In a NixOS or Home Manager configuration, add the flake as an input and install its default package:
 
 ```nix
 # flake.nix
-inputs.cargo-offload.url = "github:patrickjeremic/cargo-offload";
+inputs.cargo-offload.url = "github:pashadia/cargo-offload";
 
 # configuration
 environment.systemPackages = [
@@ -37,7 +37,7 @@ environment.systemPackages = [
 Or install with Cargo:
 
 ```sh
-cargo install --locked --git https://github.com/patrickjeremic/cargo-offload cargo-offload
+cargo install --locked --git https://github.com/pashadia/cargo-offload cargo-offload
 ```
 
 Cargo finds the binary `cargo-offload` on your `PATH` and runs it as `cargo offload`.
@@ -62,6 +62,7 @@ flowchart LR
     C --> D["Stream Cargo output back"]
     D --> E{"Sync the target state?"}
     E -- "--sync-target" --> F["Sync the target state"]
+    E -- "build, doc, run" --> I["Copy back the programs or doc/"]
     F --> G["Local Cargo reports Fresh"]
     E -- "check, clippy, test, nextest, bench" --> H["Target stays on the host"]
 ```
@@ -78,7 +79,7 @@ On Linux hosts, a mount namespace gives remote Cargo the local worktree path and
 
 ## Requirements
 
-This version supports a Linux client with a Linux host.
+The client runs on Linux or macOS. The host runs Linux. A macOS client gets the output of Cargo, but the target stays on the host and `run` is refused.
 
 This machine needs:
 
@@ -183,14 +184,15 @@ The host keeps the state of cargo-offload in `~/.cache/cargo-offload/`. Each wor
 
 ## Limits
 
-- Only a Linux client with a Linux host is supported. A host with another system or architecture can build, but the target stays on the host and `run` is refused.
+- Only a Linux client with a Linux host gets files back. With another system or architecture on the host, a macOS client included, Cargo runs there, but the target stays on the host and `run` is refused. The dashboard needs `/proc`, so a macOS client publishes no call state and warns about it.
+- The program of `run` does not get the files of `OUT_DIR` or other files of the target that it reads at run time. Pass `--sync-target` for those.
 - Nix cannot evaluate a flake in a SHA-256 git repository because libgit2 reports `unknown object format 'sha256'`. A SHA-256 repository therefore works in plain mode only until Nix supports it.
 - One call runs at a time in one worktree. A second call waits for the first.
 - A new SSH connection gives up after 30 seconds. A connection that stops answering ends the call after 60 seconds, and Cargo then runs on this machine. The host stops the remote build 60 seconds after the last heartbeat.
 - No remote run, port forwarding, or generic `exec` command is available yet.
 - Untracked ignored files never reach the host, `include =` in a Cargo configuration file is not followed, and a worktree path with `,` or `:` falls back to the direct path method.
 
-Planned after version 1, among others: `cargo offload run-remote` with port forwarding, named hosts in a configuration file, macOS clients (with a Linux host for checks and tests, with a remote Mac for local binaries), and rust-analyzer integration. The full list is in [plans/002-after-version-1.md](plans/002-after-version-1.md).
+Planned after version 1, among others: `cargo offload run-remote` with port forwarding, named hosts in a configuration file, a remote Mac for a macOS client (for local binaries), and rust-analyzer integration. The full list is in [plans/002-after-version-1.md](plans/002-after-version-1.md).
 
 ## Troubleshooting
 
