@@ -27,6 +27,7 @@ use offload_core::{
     CopyDecision, CopySet, FileStamp, IndexEntry, ManifestFile, ManifestScope, RepositoryKey,
     SiblingSources, SourceFile, UnixNanos, WorktreeIndex, WorktreeKey,
 };
+#[cfg(target_os = "linux")]
 use rustix::fs::ioctl_ficlone;
 
 use super::target::{LockMode, SyncEvent, TargetSyncError, lock};
@@ -52,6 +53,7 @@ pub type CopyFile = fn(&File, &File) -> io::Result<()>;
 pub fn reflink_or_copy(source: &File, dest: &File) -> io::Result<()> {
     // Any refusal of the clone leaves `dest` empty, and a plain copy is
     // always valid: ext4 answers `EOPNOTSUPP`, two filesystems `EXDEV`.
+    #[cfg(target_os = "linux")]
     if ioctl_ficlone(dest, source).is_ok() {
         return Ok(());
     }

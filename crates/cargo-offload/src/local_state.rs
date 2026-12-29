@@ -52,7 +52,15 @@ fn absolute(value: Option<OsString>) -> Option<PathBuf> {
 /// the SSH control sockets and of the call state files of the dashboard.
 pub fn runtime_dir() -> Result<(PathBuf, ControlDir), LocalStateError> {
     let uid = rustix::process::getuid().as_raw();
-    let path = control_dir_path(env::var_os("XDG_RUNTIME_DIR"), &env::temp_dir(), uid);
+    // macOS gives each user a long `TMPDIR` under /var/folders, and a socket path there
+    // passes the 104-byte limit of `sun_path` once ssh adds the `%C` hash. `/tmp` is
+    // short; `prepare_control_dir` refuses the folder unless this user owns it alone.
+    let temp_dir = if cfg!(target_os = "macos") {
+        PathBuf::from("/tmp")
+    } else {
+        env::temp_dir()
+    };
+    let path = control_dir_path(env::var_os("XDG_RUNTIME_DIR"), &temp_dir, uid);
     let control_dir = prepare_control_dir(&path, uid)?;
     Ok((path, control_dir))
 }
