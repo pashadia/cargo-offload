@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Send `RUST_LOG`, `RUST_BACKTRACE`, `JJ_*`, `NEXTEST_*`, `INSTA_*`, and the names of `CARGO_OFFLOAD_FORWARD_ENV` to remote Cargo and the tests.
 - Forward the SSH agent only with `CARGO_OFFLOAD_FORWARD_AGENT=1`; it was forwarded by default.
 - Share `sccache` entries between the client and the host: rustc on the host sees the `CARGO_*` variables of the client, and the client sends its `SCCACHE_BASEDIRS`.
+- Use a Linux host from a macOS client, with the `ssh` of the system. The target stays on the host and `run` is refused.
 - Run a separate `sccache` server for each call, so a server of an earlier call cannot fail a build.
 - Share remote git objects and Nix dev shells across worktrees. Reuse identical target files from local sibling worktrees.
 - Sync initialized submodules, other nested repositories, and path dependencies outside the worktree, including path patches.

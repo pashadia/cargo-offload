@@ -284,13 +284,6 @@ fn hashed_output_patterns(hash: &str) -> [String; 2] {
 /// Cargo 1.97 as `debug/.fingerprint/dl-<hash>/doc-lib-dl` and with Cargo
 /// 1.100 as `debug/build/dl/<hash>/fingerprint/doc-lib-dl`).
 ///
-/// A fingerprint file whose name starts with `test-` marks a unit that
-/// Cargo built in test mode, in both layouts (Cargo 1.97 and 1.100:
-/// `test-lib-<target>`, `test-bin-<target>`, and
-/// `test-integration-test-<target>`); a target that is only named so gives
-/// `lib-test-<name>`. With `mode=report`, `test-unit <unit>` follows the
-/// lines of such a unit (D-069).
-///
 /// Times are compared with [`AWK_TIME_KEY`].
 const UNITS_AWK: &str = r#"function nanos(t, n) { parts(t); n = sec frac; sub(/^0+/, "", n); return n == "" ? "0" : n }
 BEGIN { b = key(m) }
@@ -306,19 +299,14 @@ $1 != "F" || key($2) < b { next }
   if (!(u in rec) || nanos($3) != rec[u]) fresh[u] = 1
   doc_file = name ~ /^doc-/
   if (doc_file) doc[u] = 1
-  if (name ~ /^test-/) tested[u] = 1
   lines[u] = lines[u] (doc_file ? "doc" : "unit") " " u " " $2 "\n"
 }
 END {
   for (i = 1; i <= count; i++) {
     u = units[i]
     if (mode == "settle") { if (u in fresh) print u, profile[u], hash[u] }
-    else {
-      if (u in fresh) printf "%s", lines[u]
-      else if (rec[u] in marker) print (u in doc ? "settled-doc" : "settled"), u, rec[u]
-      else continue
-      if (u in tested) print "test-unit", u
-    }
+    else if (u in fresh) printf "%s", lines[u]
+    else if (rec[u] in marker) print (u in doc ? "settled-doc" : "settled"), u, rec[u]
   }
 }"#;
 

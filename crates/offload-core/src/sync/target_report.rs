@@ -4,7 +4,6 @@
 //! value of the client. The client strips it from the output of Cargo.
 
 use std::{
-    collections::HashSet,
     error::Error,
     ffi::OsStr,
     fmt::{self, Display, Formatter},
@@ -455,10 +454,6 @@ pub struct TargetReport {
     written: Vec<WrittenUnit>,
     docs: DocFolder,
     manifest: Vec<ManifestFile>,
-    /// The units that Cargo built in test mode.
-    test_units: Vec<TargetUnit>,
-    /// The written units that the copy leaves out.
-    skipped: Vec<TargetUnit>,
     /// The staged programs, relative to the target folder.
     programs: Vec<String>,
     strip_missing: bool,
@@ -498,7 +493,6 @@ impl TargetReport {
         let mut fingerprints = Vec::new();
         let mut settled = Vec::new();
         let mut doc_units = Vec::new();
-        let mut test_units = Vec::new();
         let mut manifest = Vec::new();
         let mut programs = Vec::new();
         let mut strip_missing = false;
@@ -572,13 +566,6 @@ impl TargetReport {
                     }
                     settled.push(WrittenUnit::new(unit, call));
                 }
-                "test-unit" => {
-                    let unit = TargetUnit::parse(rest).ok_or_else(invalid)?;
-                    if !profiles.contains(unit.profile()) {
-                        return Err(invalid());
-                    }
-                    test_units.push(unit);
-                }
                 "file" => manifest.push(ManifestFile::parse(rest).ok_or_else(invalid)?),
                 "program" => programs.push(program_path(rest).ok_or_else(invalid)?),
                 "strip-failed" => strip_failed.push(rest.to_owned()),
@@ -619,8 +606,6 @@ impl TargetReport {
             docs,
             profiles,
             manifest,
-            test_units,
-            skipped: Vec::new(),
             programs,
             strip_missing,
             strip_failed,
@@ -648,21 +633,6 @@ impl TargetReport {
     #[must_use]
     pub fn profiles(&self) -> &[ProfileDir] {
         &self.profiles
-    }
-
-    /// Moves the written units that Cargo built in test mode from
-    /// [`written`](Self::written) to [`skipped_units`](Self::skipped_units)
-    /// (D-069).
-    pub fn skip_test_units(&mut self) {
-        let test_units: HashSet<&TargetUnit> = self.test_units.iter().collect();
-        let skipped = &mut self.skipped;
-        self.written.retain(|written| {
-            let skip = test_units.contains(written.unit());
-            if skip {
-                skipped.push(written.unit().clone());
-            }
-            !skip
-        });
     }
 
     /// The staged programs and libraries, relative to the target folder
@@ -699,13 +669,6 @@ impl TargetReport {
     #[must_use]
     pub const fn run_info(&self) -> Option<&RunInfo> {
         self.run.as_ref()
-    }
-
-    /// The written units that the copy leaves out, sorted.
-    #[inline]
-    #[must_use]
-    pub fn skipped_units(&self) -> &[TargetUnit] {
-        &self.skipped
     }
 
     /// The units that remote Cargo wrote since the last finished sync, each

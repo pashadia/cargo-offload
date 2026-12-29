@@ -937,48 +937,6 @@ fn the_copy_waits_for_local_cargo_in_cargo_lock_order() {
     });
 }
 
-/// D-069: a skipped test unit is neither copied nor re-dated, and the sync
-/// does not count as finished, so the markers of its call stay.
-#[test]
-fn skipped_test_units_stay_as_they_are_and_the_sync_is_not_recorded() {
-    const STALE: &str = "debug/build/app/4444444444444444";
-    const ABSENT: &str = "debug/.fingerprint/app-5555555555555555";
-    const ABSENT_OUTPUT: &str = "debug/deps/app-5555555555555555";
-    let fixture = Fixture::new();
-    for file in UNIT_FILES {
-        write(&fixture.remote.join(STALE).join(file), "remote", at(2_000));
-    }
-    let fingerprint = format!("{ABSENT}/test-lib-app");
-    write(&fixture.remote.join(&fingerprint), "remote", at(2_000));
-    write(&fixture.remote.join(ABSENT_OUTPUT), "remote", at(2_000));
-    let stale = fixture.local_file(STALE, "out/lib.rlib");
-    write(&stale, "local", at(1_000));
-    let text = format!(
-        "rsync yes\ntarget target\ncall {THIS_CALL} 1999.5\nprofile debug\n\
-         unit {BUILT} 2000\nunit {STALE} 2000\nunit {ABSENT} 2000\n\
-         test-unit {STALE}\ntest-unit {ABSENT}\nend\n"
-    );
-    let mut report = TargetReport::parse(text.as_bytes()).expect("report");
-    report.skip_test_units();
-
-    assert_eq!(
-        fixture.sync_report(&report).expect("sync"),
-        TargetSync::Copied
-    );
-
-    assert_eq!(
-        (read(&stale), modified(&stale)),
-        ("local".to_owned(), at(1_000))
-    );
-    assert!(!fixture.local_file(STALE, "out/gen.rs").exists());
-    assert!(!fixture.dir.join(ABSENT).exists());
-    assert!(!fixture.dir.join(ABSENT_OUTPUT).exists());
-    let built = fixture.local_file(BUILT, "out/lib.rlib");
-    assert_eq!(read(&built), "remote");
-    assert_eq!(modified(&built), at(3_000));
-    assert_eq!(fixture.local.synced_through().expect("record"), None);
-}
-
 /// D-070: a program that the host could not copy fails the sync before
 /// anything local changes.
 #[test]
