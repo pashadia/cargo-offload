@@ -22,8 +22,11 @@ use std::{
 
 use offload_core::{CommitId, FileTimes, SourceKey, TimeScope};
 
-use super::snapshot::{
-    CACHE_TAG, GIT_FATAL, Repository, SnapshotError, Step, is_tagged, object_id, run,
+use super::{
+    lock::SnapshotLock,
+    snapshot::{
+        CACHE_TAG, GIT_FATAL, Repository, SnapshotError, Step, is_tagged, object_id, run_locked,
+    },
 };
 
 /// The lock file that Cargo creates in every profile folder of a target.
@@ -81,6 +84,7 @@ impl Source {
 /// keys of the source indexes that the snapshot used.
 pub(super) struct Walk<'r> {
     repository: &'r Repository,
+    lock: &'r SnapshotLock,
     scope: TimeScope,
     /// The object folders of the repositories of the sources. Every git
     /// child reads them as alternates, so a blob that a user repository
@@ -90,13 +94,23 @@ pub(super) struct Walk<'r> {
 }
 
 impl<'r> Walk<'r> {
-    pub(super) fn new(repository: &'r Repository, scope: TimeScope) -> Self {
+    pub(super) fn new(
+        repository: &'r Repository,
+        lock: &'r SnapshotLock,
+        scope: TimeScope,
+    ) -> Self {
         Self {
             repository,
+            lock,
             scope,
             objects: vec![repository.user_objects().to_path_buf()],
             used: BTreeSet::new(),
         }
+    }
+
+    /// Runs a git child under the lock of the snapshot state.
+    pub(super) fn run(&self, step: Step, command: Command) -> Result<Vec<u8>, SnapshotError> {
+        run_locked(step, command, self.lock)
     }
 
     /// The object folders that the sources read, for the pack.
@@ -157,7 +171,7 @@ impl<'r> Walk<'r> {
             "--",
         ])
         .args(scope_specs(source));
-        let listing = run(Step::ListFiles, list, None)?;
+        let listing = self.run(Step::ListFiles, list)?;
 
         // An ignore rule does not exclude a file that the user's index
         // tracks. Read that set without replacing GIT_INDEX_FILE, then
@@ -184,8 +198,8 @@ impl<'r> Walk<'r> {
                     .args(scope_specs(source));
                 }
                 (
-                    run(Step::ListFiles, previous, None)?,
-                    run(Step::ListFiles, current, None)?,
+                    self.run(Step::ListFiles, previous)?,
+                    self.run(Step::ListFiles, current)?,
                 )
             }
         };
@@ -209,7 +223,7 @@ impl<'r> Walk<'r> {
             unstage
                 .args(["rm", "-r", "--cached", "-q", "--ignore-unmatch", "--"])
                 .args(stale.iter().map(|path| pathspec(":(top,literal)", path)));
-            run(Step::Unstage, unstage, None)?;
+            self.run(Step::Unstage, unstage)?;
         }
 
         let mut listed = listed_files(&listing)?;
@@ -262,7 +276,7 @@ impl<'r> Walk<'r> {
                     .into_iter()
                     .map(|folder| pathspec(":(top,exclude,literal)", folder)),
             );
-        run(Step::Add, add, None)?;
+        self.run(Step::Add, add)?;
         let forced: Vec<&Path> = current
             .iter()
             .map(|file| file.path)
@@ -279,7 +293,7 @@ impl<'r> Walk<'r> {
                     .into_iter()
                     .map(|path| pathspec(":(top,literal)", path)),
             );
-            run(Step::Add, add, None)?;
+            self.run(Step::Add, add)?;
         }
         let indexed = holding(true);
         if !indexed.is_empty() {
@@ -291,7 +305,7 @@ impl<'r> Walk<'r> {
                         .into_iter()
                         .map(|folder| pathspec(":(top,literal)", folder)),
                 );
-            run(Step::Unstage, unstage, None)?;
+            self.run(Step::Unstage, unstage)?;
         }
 
         let tree = self.write_tree(source)?;
@@ -365,7 +379,7 @@ impl<'r> Walk<'r> {
     fn write_tree(&self, source: &Source) -> Result<CommitId, SnapshotError> {
         let mut write_tree = self.git(source);
         write_tree.arg("write-tree");
-        let error = match run(Step::WriteTree, write_tree, None) {
+        let error = match self.run(Step::WriteTree, write_tree) {
             Ok(output) => return object_id(Step::WriteTree, &output),
             Err(error) => error,
         };
@@ -377,10 +391,7 @@ impl<'r> Walk<'r> {
         }
         let mut write_tree = self.git(source);
         write_tree.args(["write-tree", "--missing-ok"]);
-        let tree = object_id(
-            Step::FindMissing,
-            &run(Step::FindMissing, write_tree, None)?,
-        )?;
+        let tree = object_id(Step::FindMissing, &self.run(Step::FindMissing, write_tree)?)?;
         if self.repository.missing(&self.objects, &[tree.as_str()])? {
             Err(SnapshotError::LostObject)
         } else {
@@ -407,18 +418,18 @@ impl<'r> Walk<'r> {
             Some(tree) => read.args(["read-tree", tree.as_str()]),
             None => read.args(["read-tree", "--empty"]),
         };
-        run(Step::Join, read, None)?;
+        self.run(Step::Join, read)?;
         for (folder, tree) in grafts {
             let mut prefix = OsString::from("--prefix=");
             prefix.push(folder);
             prefix.push("/");
             let mut read = git();
             read.arg("read-tree").arg(prefix).arg(tree.as_str());
-            run(Step::Join, read, None)?;
+            self.run(Step::Join, read)?;
         }
         let mut write_tree = git();
         write_tree.arg("write-tree");
-        let tree = object_id(Step::Join, &run(Step::Join, write_tree, None)?);
+        let tree = object_id(Step::Join, &self.run(Step::Join, write_tree)?);
         // The join index holds no state between snapshots.
         let _ = fs::remove_file(&index);
         tree
@@ -459,7 +470,7 @@ impl<'r> Walk<'r> {
                 let mut diff = self.git(source);
                 diff.args(["diff-files", "-z", "--name-only", "--"])
                     .args(scope_specs(source));
-                run(Step::ChangedFiles, diff, None)?
+                self.run(Step::ChangedFiles, diff)?
             }
         };
         let listed = listed.iter().filter(|file| match self.scope {

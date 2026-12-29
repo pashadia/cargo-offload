@@ -219,7 +219,7 @@ pub(super) fn outside_sources(
                         ))
                         .arg("--")
                         .arg(&git_dir);
-                    run(Step::Discover, init, None)?;
+                    walk.run(Step::Discover, init)?;
                 }
                 SourceGit::Tool(git_dir)
             }

@@ -3,6 +3,7 @@
 //! host in both places.
 
 use std::{
+    cell::Cell,
     collections::BTreeMap,
     env,
     fs::{self, Metadata},
@@ -81,9 +82,18 @@ fn open(dir: &Path) -> Repository {
     Repository::discover_with(dir, isolated_git).expect("discover")
 }
 
+/// The turn of a call that waits for no other call.
+fn lock_now(repo: &Repository) -> SnapshotLock {
+    repo.lock_snapshot(Patience::CALL, |holder| {
+        panic!("no other call holds the lock, but process {holder:?} does")
+    })
+    .expect("lock")
+}
+
 /// A snapshot of `repo` with the times of all files and no outside path.
 fn take(repo: &Repository, known_targets: &[PathBuf]) -> Snapshot {
     repo.snapshot(
+        &lock_now(repo),
         known_targets,
         TimeScope::All,
         None,
@@ -391,7 +401,9 @@ impl Remote {
         } else {
             TimeScope::All
         };
-        let snapshot = repo.snapshot(&[], scope, None, outside).expect("snapshot");
+        let snapshot = repo
+            .snapshot(&lock_now(repo), &[], scope, None, outside)
+            .expect("snapshot");
         let plan = SyncPlan::new(snapshot.commit.clone(), confirmed.load().expect("load"));
         let call = |plan: &SyncPlan, snapshot: &Snapshot| {
             self.call_with(
@@ -407,14 +419,14 @@ impl Remote {
             RunOutcome::Repair(Repair::StaleTree) => {
                 confirmed.forget_all().expect("forget");
                 let full = repo
-                    .snapshot(&[], TimeScope::All, None, outside)
+                    .snapshot(&lock_now(repo), &[], TimeScope::All, None, outside)
                     .expect("snapshot");
                 let plan = SyncPlan::new(full.commit.clone(), []);
                 (Some(Repair::StaleTree), call(&plan, &full))
             }
             RunOutcome::Repair(Repair::StaleTimes) => {
                 let full = repo
-                    .snapshot(&[], TimeScope::All, None, outside)
+                    .snapshot(&lock_now(repo), &[], TimeScope::All, None, outside)
                     .expect("snapshot");
                 (Some(Repair::StaleTimes), call(&plan, &full))
             }
@@ -1285,7 +1297,13 @@ fn assert_home_capture_rejected(dependency: &Path) {
     let repo = open(&dir);
     let outside = outside_dependency(dependency);
     let error = repo
-        .snapshot(&[], TimeScope::All, Some(Path::new("/home/me")), &outside)
+        .snapshot(
+            &lock_now(&repo),
+            &[],
+            TimeScope::All,
+            Some(Path::new("/home/me")),
+            &outside,
+        )
         .expect_err("an outside home or its ancestor must not be snapshotted");
     assert!(
         matches!(&error, SnapshotError::OutsidePathContainsHome(path) if path == dependency),
@@ -1508,4 +1526,153 @@ fn the_snapshot_takes_the_raw_bytes_without_git_attributes() {
         let synced = fs::read(remote.work_dir(&repo).join(name)).expect("synced file");
         assert_eq!(synced, content, "{name} in the remote work tree");
     }
+}
+
+/// git whose first `git add` finds its index lock taken by itself for as
+/// long as the test wants: it creates `<index>.lock` as `git add` does,
+/// reports in the FIFO `held` next to the worktree, waits for the FIFO
+/// `gate`, and then runs as usual.
+fn slow_add_git() -> Command {
+    let mut command = Command::new("sh");
+    command
+        .arg("-c")
+        .arg(
+            r#"case " $* " in
+  *" add "*) if mkdir ../first 2>/dev/null; then
+    : >"$GIT_INDEX_FILE.lock"
+    echo held >../held
+    read -r _ <../gate
+    rm "$GIT_INDEX_FILE.lock"
+  fi ;;
+esac
+exec git "$@""#,
+        )
+        .arg("sh")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1");
+    command
+}
+
+/// Two calls of one worktree at the same moment share the tool index. The
+/// second one waits until the first has its snapshot, and takes its own
+/// after that: it holds a file that changed during the wait.
+#[test]
+fn a_second_call_of_a_worktree_waits_for_the_snapshot_of_the_first() {
+    let temp = TempDir::new().expect("temp dir");
+    let dir = temp.path().join("user");
+    user_repo(&dir, &[("a.txt", "a\n")]);
+    let status = Command::new("mkfifo")
+        .args([temp.path().join("held"), temp.path().join("gate")])
+        .status()
+        .expect("run mkfifo");
+    assert!(status.success());
+    let repo = Repository::discover_with(&dir, slow_add_git).expect("discover");
+    let open_gate = || fs::write(temp.path().join("gate"), "go\n").expect("open the gate");
+    let snapshot = |lock: Result<SnapshotLock, SnapshotError>| {
+        repo.snapshot(&lock?, &[], TimeScope::All, None, &OutsideItems::default())
+    };
+    let waited = Cell::new(false);
+    let second = thread::scope(|scope| {
+        let first = scope.spawn(|| snapshot(repo.lock_snapshot(Patience::CALL, |_| {})));
+        fs::read(temp.path().join("held")).expect("the first call holds the index");
+        let patience = Patience::new(Duration::ZERO, Duration::from_secs(30));
+        let second = snapshot(repo.lock_snapshot(patience, |holder| {
+            assert_eq!(
+                holder,
+                Some(std::process::id()),
+                "the message names the holder"
+            );
+            waited.set(true);
+            write(&dir, "a.txt", "changed during the wait\n");
+            open_gate();
+        }));
+        if !waited.get() {
+            open_gate();
+        }
+        first.join().expect("first call").expect("first snapshot");
+        second.expect("second snapshot")
+    });
+    assert!(waited.get(), "the second call waited");
+    assert_eq!(
+        snapshot_file(&repo, &second.commit, "a.txt"),
+        "changed during the wait\n"
+    );
+}
+
+/// git whose first `git add` leaves a frozen child behind, which has its
+/// standard input. The file `child` next to the worktree gets its process
+/// ID.
+fn git_with_a_frozen_child() -> Command {
+    let mut command = Command::new("sh");
+    command
+        .arg("-c")
+        .arg(
+            r#"case " $* " in
+  *" add "*) if mkdir ../first 2>/dev/null; then
+    sh -c 'kill -STOP $$' <&0 >/dev/null 2>&1 &
+    echo $! >../child
+  fi ;;
+esac
+exec git "$@""#,
+        )
+        .arg("sh")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1");
+    command
+}
+
+/// A git child can outlive its call, and a holder can be frozen: the next
+/// call then waits, and ends with an error that names the call. When the
+/// holder is killed, the lock is free.
+#[test]
+fn a_frozen_git_child_ends_the_wait_with_an_error_and_a_killed_one_frees_the_lock() {
+    let temp = TempDir::new().expect("temp dir");
+    let dir = temp.path().join("user");
+    user_repo(&dir, &[("a.txt", "a\n")]);
+    let repo = Repository::discover_with(&dir, git_with_a_frozen_child).expect("discover");
+    let before = commit(&repo, &[]);
+    let child = fs::read_to_string(temp.path().join("child")).expect("the child runs");
+
+    let mut waits = 0;
+    let patience = Patience::new(Duration::ZERO, Duration::from_millis(100));
+    let next = repo.lock_snapshot(patience, |_| waits += 1);
+    let killed = Command::new("kill")
+        .args(["-KILL", child.trim()])
+        .status()
+        .expect("run kill");
+    assert!(killed.success(), "the frozen child was still there");
+
+    let error = next.expect_err("the child is frozen");
+    assert_eq!(waits, 1);
+    let message = error.to_string();
+    let process = format!("(process {})", std::process::id());
+    assert!(
+        matches!(error, SnapshotError::Busy { .. }) && message.contains(&process),
+        "{message}"
+    );
+    assert_eq!(commit(&repo, &[]), before);
+}
+
+/// A killed git leaves `<index>.lock` behind for each index of the tool.
+#[test]
+fn index_locks_of_a_killed_git_do_not_stop_the_next_call() {
+    let temp = TempDir::new().expect("temp dir");
+    let dir = temp.path().join("user");
+    user_repo(&dir, &[("a.txt", "a\n")]);
+    // A nested repository, so the snapshot uses a source index and the join
+    // index too.
+    user_repo(&dir.join("nested"), &[("b.txt", "b\n")]);
+    let repo = open(&dir);
+    let before = commit(&repo, &[]);
+    let sources = fs::read_dir(repo.sources_dir()).expect("source indexes");
+    let mut indexes: Vec<PathBuf> = sources
+        .map(|entry| entry.expect("source").path().join("index"))
+        .collect();
+    assert_eq!(indexes.len(), 1, "the index of the nested repository");
+    indexes.extend([repo.tool_index(), repo.join_index()]);
+    for index in indexes {
+        fs::write(index.with_added_extension("lock"), "").expect("left-over lock");
+    }
+
+    assert_eq!(commit(&repo, &[]), before);
 }

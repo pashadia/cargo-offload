@@ -18,6 +18,7 @@ use super::{CargoCommand, CargoError, REMOTE_ROOT, RemoteHost, dev_shell::CallEn
 use crate::{
     plain::RustupPrompt,
     sync::{
+        lock::{Patience, SnapshotLock},
         outside::outside_items,
         snapshot::{Repository, SnapshotError},
     },
@@ -150,7 +151,7 @@ impl CargoCommand {
             "cargo-offload: an object of the snapshot state is gone, probably after `git gc`; \
              taking a full snapshot"
         );
-        self.repository.reset_index()?;
+        self.repository.reset_index(&self.lock_snapshot()?)?;
         self.confirmed.forget_all()?;
         self.snapshot_and_pack(
             Vec::new(),
@@ -162,6 +163,18 @@ impl CargoCommand {
         .map_err(CargoError::SnapshotAfterReset)
     }
 
+    /// The turn of this call at the snapshot state, after the parallel
+    /// calls of the worktree that came first.
+    fn lock_snapshot(&self) -> Result<SnapshotLock, SnapshotError> {
+        self.repository.lock_snapshot(Patience::CALL, |holder| {
+            let process = holder.map_or_else(String::new, |id| format!(" (process {id})"));
+            eprintln!(
+                "cargo-offload: waiting for another cargo offload call of this worktree{process} \
+                 to read the files"
+            );
+        })
+    }
+
     fn snapshot_and_pack(
         &self,
         assumed: Vec<CommitId>,
@@ -170,6 +183,9 @@ impl CargoCommand {
         outside: &OutsideItems,
         same_paths: &SamePaths,
     ) -> Result<PreparedSync, SnapshotError> {
+        // T comes after the wait for the lock: a file changed during the
+        // wait is part of the snapshot, so it must not be newer than T.
+        let lock = self.lock_snapshot()?;
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|since| u64::try_from(since.as_nanos()).unwrap_or(u64::MAX))
@@ -177,7 +193,9 @@ impl CargoCommand {
         let call = CallTime::from_nanos(nanos);
         let snapshot =
             self.repository
-                .snapshot(known_targets, scope, self.home.as_deref(), outside)?;
+                .snapshot(&lock, known_targets, scope, self.home.as_deref(), outside)?;
+        // The pack reads only objects, which no call changes or removes.
+        drop(lock);
         let plan = SyncPlan::new(snapshot.commit, assumed);
         let pack = self.repository.pack(&plan, &snapshot.objects)?;
         Ok(PreparedSync {

@@ -19,6 +19,7 @@ The tool keeps its own git state in two places, so that all worktrees of a repos
 | Object folder | `<common git dir>/cargo-offload/v1/objects` | All worktrees of the repository |
 | Index | `<git dir>/cargo-offload/v1/index` | One worktree |
 | Indexes of the other sources | `<git dir>/cargo-offload/v1/sources/<key>/index` | One worktree |
+| Lock of the indexes | `<git dir>/cargo-offload/v1/lock` | One worktree |
 
 `<common git dir>` is the folder that `git rev-parse --git-common-dir` prints. `<git dir>` is the folder that `git rev-parse --git-dir` prints.
 
@@ -52,6 +53,18 @@ For each source in a repository, `git ls-files -z -t -s --cached --ignored --exc
 - The snapshot carries the local file times, in nanoseconds, so the remote work tree has the same times as the local one (D-043). It takes the time of each regular file that is new since the last snapshot (untracked in the tool index) or whose file status differs from the tool index (`git diff-files --name-only`, which reads no content), or of every listed file when the remote host needs all times. The client reads each time with `lstat` before `git add` reads the content, so a file that changes in between reaches the remote host with its new content and an older time; the local file is then newer, and local Cargo builds again instead of taking the old build as fresh. The times reach the remote host in the script of the call; the remote script sets them after the checkout. See [Local file times on the remote host](target-sync.md#local-file-times-on-the-remote-host).
 
 Prototype on this repository (2026-11-27): the first snapshot took 8 to 11 ms. The user object store kept 26 files before and after, and `git status` stayed clean.
+
+### Parallel calls of one worktree
+
+Several calls can start at the same moment in one worktree, for example one for each crate folder. They share the tool index, the join index, and the folder of the source indexes, and git itself does not wait for an index: the second `git add` stops with `index.lock: File exists`. Each call therefore holds an exclusive lock from right before T of the call is read (see [Timestamps](target-sync.md#timestamps)) until its snapshot commit is written. A call has its own snapshot after that, whatever the next one does to the indexes. The pack is built without the lock, because it reads only objects.
+
+- The calls share one index, so only the first one hashes the worktree; the others find its stat data. A private index for each call would need no lock, but parallel first calls would each hash every file, and the private indexes would have to be merged or thrown away.
+- The lock is `flock(2)` on `<git dir>/cargo-offload/v1/lock`, called by the client itself, so macOS needs no `flock` command. The kernel releases it when the last process with the open file exits, also after `SIGKILL`.
+- Each git child of the snapshot gets the open lock file as its standard input. When the call is killed and its `git add` runs on, the next call waits for that git too.
+- A killed git leaves `<index>.lock` behind. A call that holds the lock knows that no git writes an index, so it removes these files before it starts. A cargo-offload without this lock does not count: do not run an older version in the same worktree at the same time.
+- A call that waits for more than 1 s says so on standard error, with the process ID that the holder wrote into the lock file. After 5 more minutes, for example because the holder is stopped, the call ends with an error that names the process and the lock file. The holder hashes files only, so a normal wait is far shorter.
+- Calls of different worktrees never wait for each other: each worktree has its own lock and indexes.
+- On the remote host, the calls of one worktree then run one after another (see [Workspace lock](transport.md#workspace-lock)).
 
 ## Transfer
 

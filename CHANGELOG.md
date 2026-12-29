@@ -24,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Share `sccache` entries between the client and the host: rustc on the host sees the `CARGO_*` variables of the client, and the client sends its `SCCACHE_BASEDIRS`.
 - Use a Linux host from a macOS client, with the `ssh` of the system. The target stays on the host and `run` is refused.
 - Run a separate `sccache` server for each call, so a server of an earlier call cannot fail a build.
+- Start several commands at the same moment in one worktree: each waits for its turn to read the files. All but one could fail with `index.lock: File exists`.
 - Share remote git objects and Nix dev shells across worktrees. Reuse identical target files from local sibling worktrees.
 - Sync initialized submodules, other nested repositories, and path dependencies outside the worktree, including path patches.
 - Show running and finished calls, phase steppers, transfer progress, and live Cargo output with `cargo offload tui`.

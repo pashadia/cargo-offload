@@ -18,6 +18,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, ExitStatus, Stdio},
     str,
+    time::Duration,
 };
 
 use offload_core::{
@@ -26,6 +27,7 @@ use offload_core::{
 };
 
 use super::{
+    lock::{Patience, SnapshotLock},
     outside::outside_sources,
     source::{Source, SourceGit, Walk},
 };
@@ -223,6 +225,37 @@ impl Repository {
         ConfirmedSnapshots::new(&self.common_git_dir.join(TOOL_DIR), host)
     }
 
+    /// Takes the turn of this call at the snapshot state of the worktree.
+    /// A parallel call of the same worktree waits here, at most as long as
+    /// `patience` says; `on_wait` hears of the wait.
+    ///
+    /// A git process that was killed leaves the lock file of its index
+    /// behind, and every later git would fail on it. Each git child that
+    /// writes an index holds the lock of this call, so a lock file that
+    /// exists now belongs to no running process, and it goes.
+    pub fn lock_snapshot(
+        &self,
+        patience: Patience,
+        on_wait: impl FnOnce(Option<u32>),
+    ) -> Result<SnapshotLock, SnapshotError> {
+        create_folder(&self.git_dir.join(TOOL_DIR))?;
+        let lock = SnapshotLock::acquire(&self.snapshot_lock(), patience, on_wait)?;
+        let sources = self.sources_dir();
+        // After the lock: a reset of the call before removes the folder.
+        create_folder(&sources)?;
+        remove_index_lock(&self.tool_index())?;
+        remove_index_lock(&self.join_index())?;
+        let io = |source| SnapshotError::Io {
+            action: "read the source indexes",
+            path: sources.clone(),
+            source,
+        };
+        for entry in fs::read_dir(&sources).map_err(io)? {
+            remove_index_lock(&entry.map_err(io)?.path().join("index"))?;
+        }
+        Ok(lock)
+    }
+
     /// Takes a snapshot of the files on disk: tracked files, also those
     /// that an ignore rule matches, with their staged and unstaged changes,
     /// and untracked files that git does not ignore, with the files of each
@@ -245,22 +278,20 @@ impl Repository {
     /// The snapshot carries the local times of the files of `scope`
     /// (D-043), read before `git add` reads their content. `home` is the
     /// local home folder, used to reject an outside path that contains it.
+    ///
+    /// `lock` is the turn of this call at the snapshot state, see
+    /// [`Repository::lock_snapshot`].
     pub fn snapshot(
         &self,
+        lock: &SnapshotLock,
         known_targets: &[PathBuf],
         scope: TimeScope,
         home: Option<&Path>,
         outside: &OutsideItems,
     ) -> Result<Snapshot, SnapshotError> {
         reject_home_capture(home, outside)?;
-        for dir in [self.tool_objects(), self.sources_dir()] {
-            fs::create_dir_all(&dir).map_err(|source| SnapshotError::Io {
-                action: "create the snapshot folder",
-                path: dir.clone(),
-                source,
-            })?;
-        }
-        let mut walk = Walk::new(self, scope);
+        create_folder(&self.tool_objects())?;
+        let mut walk = Walk::new(self, lock, scope);
         let mut times = FileTimes::new(scope);
         let worktree = Source::new(
             self.worktree.clone(),
@@ -460,8 +491,9 @@ impl Repository {
 
     /// Deletes the tool index and the indexes of the other sources. The
     /// next snapshot hashes every file again and stores each object that
-    /// no object folder holds.
-    pub fn reset_index(&self) -> Result<(), SnapshotError> {
+    /// no object folder holds. The caller holds the turn at the snapshot
+    /// state.
+    pub fn reset_index(&self, _lock: &SnapshotLock) -> Result<(), SnapshotError> {
         let index = self.tool_index();
         match fs::remove_file(&index) {
             Ok(()) => {}
@@ -504,6 +536,11 @@ impl Repository {
         self.git_dir.join(TOOL_DIR).join("join-index")
     }
 
+    /// The file that a call locks for its turn at the snapshot state.
+    fn snapshot_lock(&self) -> PathBuf {
+        self.git_dir.join(TOOL_DIR).join("lock")
+    }
+
     fn tool_objects(&self) -> PathBuf {
         self.common_git_dir.join(TOOL_DIR).join("objects")
     }
@@ -535,6 +572,27 @@ impl Repository {
             .env("GIT_OBJECT_DIRECTORY", self.tool_objects())
             .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", alternates);
         command
+    }
+}
+
+fn create_folder(dir: &Path) -> Result<(), SnapshotError> {
+    fs::create_dir_all(dir).map_err(|source| SnapshotError::Io {
+        action: "create the snapshot folder",
+        path: dir.to_path_buf(),
+        source,
+    })
+}
+
+/// Removes `<index>.lock`, which git creates to write the index `index`.
+fn remove_index_lock(index: &Path) -> Result<(), SnapshotError> {
+    let path = index.with_added_extension("lock");
+    match fs::remove_file(&path) {
+        Err(source) if source.kind() != ErrorKind::NotFound => Err(SnapshotError::Io {
+            action: "remove the index lock of a killed git",
+            path,
+            source,
+        }),
+        Ok(()) | Err(_) => Ok(()),
     }
 }
 
@@ -592,7 +650,7 @@ fn alternate_entry(path: &Path) -> OsString {
 /// full output pipe.
 pub(super) fn run(
     step: Step,
-    mut command: Command,
+    command: Command,
     input: Option<&[u8]>,
 ) -> Result<Vec<u8>, SnapshotError> {
     let stdin = if input.is_some() {
@@ -600,6 +658,29 @@ pub(super) fn run(
     } else {
         Stdio::null()
     };
+    run_with(step, command, stdin, input)
+}
+
+/// Runs a git child that works on the snapshot state, as [`run`] does. The
+/// child shares `lock`, so it keeps other calls out also when this process
+/// ends before it.
+pub(super) fn run_locked(
+    step: Step,
+    command: Command,
+    lock: &SnapshotLock,
+) -> Result<Vec<u8>, SnapshotError> {
+    let stdin = lock
+        .stdin()
+        .map_err(|source| SnapshotError::Spawn { step, source })?;
+    run_with(step, command, stdin, None)
+}
+
+fn run_with(
+    step: Step,
+    mut command: Command,
+    stdin: Stdio,
+    input: Option<&[u8]>,
+) -> Result<Vec<u8>, SnapshotError> {
     let mut child = command
         .stdin(stdin)
         .stdout(Stdio::piped())
@@ -705,6 +786,13 @@ pub enum SnapshotError {
     /// git failed because an object that the tool state names is gone,
     /// probably after `git gc` of the user.
     LostObject,
+    /// Another call of the worktree held the lock of the snapshot state for
+    /// all of the time `waited`. `holder` is its process ID, if known.
+    Busy {
+        path: PathBuf,
+        holder: Option<u32>,
+        waited: Duration,
+    },
     /// The local `cargo metadata` printed an output that the client cannot
     /// read.
     Metadata(MetadataError),
@@ -731,6 +819,23 @@ impl Display for SnapshotError {
             }
             Self::Io { action, path, .. } => write!(f, "cannot {action} at {}", path.display()),
             Self::LostObject => f.write_str("an object of the snapshot state is gone"),
+            Self::Busy {
+                path,
+                holder,
+                waited,
+            } => {
+                f.write_str("another cargo offload call of this worktree ")?;
+                if let Some(holder) = holder {
+                    write!(f, "(process {holder}) ")?;
+                }
+                write!(
+                    f,
+                    "still reads the files after {} s; if it hangs, end it and run the command \
+                     again (lock file {})",
+                    waited.as_secs(),
+                    path.display()
+                )
+            }
             Self::Metadata(_) => write!(f, "cannot {}", Step::Metadata.action()),
             Self::OutsidePathContainsHome(path) => write!(
                 f,
@@ -751,6 +856,7 @@ impl Error for SnapshotError {
             Self::Git { .. }
             | Self::Output(_)
             | Self::LostObject
+            | Self::Busy { .. }
             | Self::OutsidePathContainsHome(_) => None,
         }
     }
