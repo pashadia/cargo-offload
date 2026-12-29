@@ -13,6 +13,7 @@ use std::{
 };
 
 use super::{
+    build_record::UNSETTLED,
     call_times::{CallMarker, CallTime, RemoteTime, WrittenUnit, unit_call_times},
     file_times::touch_stamp,
     programs::{ReportListing, RunInfo, push_listing, unhex},
@@ -274,7 +275,9 @@ impl TargetReportStep {
                 &call,
                 " \"$t\"; then printf '%s\\n' ",
                 &call,
-                " >>\"$ws/settled\"; fi\nfi\n",
+                " >>\"$ws/settled\"; rm -f -- ",
+                UNSETTLED,
+                "; fi\nfi\n",
             ],
         );
         if self.listing != ReportListing::Units {

@@ -38,6 +38,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Take the host from `--host` before the Cargo subcommand or from `CARGO_OFFLOAD_HOST`. Pass host names, `user@host`, and aliases from `~/.ssh/config` directly to `ssh`.
 - Sync build state into the target folder that Cargo selects instead of copying selected artifacts to `target/offload/`.
 - Mirror `RUSTUP_HOME` in plain-mode mount namespaces when local Cargo comes from rustup, so a following local `cargo clippy` stays `Fresh`. Warn once per host when the direct method, no namespace, or a non-rustup Cargo prevents that mirror.
+- Build the sources of the call on the host when a file is older than an earlier build there. A call that another one overtook, or an edit made during a build, could report the result of other sources.
 
 ### Removed
 

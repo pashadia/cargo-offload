@@ -10,6 +10,7 @@
 //!   the units that Cargo wrote, and the client copies the target with
 //!   rsync and the filter rules of this module.
 
+mod build_record;
 mod call_times;
 mod file_times;
 mod programs;

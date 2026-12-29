@@ -524,3 +524,6 @@ fn run_help_starts_nothing() {
         assert!(command.take_launch().is_none(), "{help}");
     }
 }
+
+#[path = "source_state_tests.rs"]
+mod source_state;
