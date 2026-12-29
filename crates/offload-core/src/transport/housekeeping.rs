@@ -10,7 +10,7 @@
 //! for the same files: 9 for a workspace or dev shell lock, 6 for a
 //! repository lock, and 5 for the lock of the floor check.
 
-use super::remote_script::{LockKind, RemoteScript, ScriptStep, lock_kind_step};
+use super::remote_script::{LockKind, RemoteScript, ScriptStep, lock_kind_step, wait_notice};
 use crate::{
     ShellWord,
     limits::{FREE_FLOOR_MAX, FREE_FLOOR_MIN, FREE_FLOOR_PERCENT, GC_UNUSED_AGE},
@@ -93,6 +93,11 @@ impl Housekeeping {
     pub fn gc_script(&self, run: GcRun, clock: HostClock) -> RemoteScript {
         let mut text = prelude(LockKind::Exclusive);
         text.push_str("hk_repo_lock() {\n");
+        text.push_str(&wait_notice(
+            6,
+            LockKind::Exclusive,
+            "running commands that sync this repository",
+        ));
         text.push_str(&lock_kind_step(6, "repository", LockKind::Exclusive));
         text.push_str("}\n");
 
@@ -179,6 +184,7 @@ fn prelude(floor_lock: LockKind) -> String {
     );
     text.push_str(&lock_kind_step(9, "workspace or dev shell", LockKind::Try));
     text.push_str("}\nhk_floor_lock() {\n");
+    text.push_str(&wait_notice(5, floor_lock, "a running free space check"));
     text.push_str(&lock_kind_step(5, "free space floor", floor_lock));
     text.push_str("}\n");
     text.push_str(FUNCTIONS);

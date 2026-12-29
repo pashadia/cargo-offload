@@ -14,7 +14,7 @@ use std::{
 
 use crate::{
     QuoteError, Repair, ScriptCleanup, ScriptCommand, ScriptStep, ShellWord, WorktreeKey,
-    transport::{lock_exec_step, lock_holds_file, lock_step},
+    transport::{LockKind, lock_exec_step, lock_holds_file, lock_step, wait_notice},
 };
 
 /// Length of the hash part of a store path name, in nix-base32 characters
@@ -248,7 +248,7 @@ if [ ! -e \"$nix_env/profile\" ]; then
   nix_start=$(date +%s)
   (
     trap 'kill -s TERM \"${{!:-}}\" 2>/dev/null || :; wait \"${{!:-}}\" 2>/dev/null || :; exit 1' USR1
-    while :; do
+{notice}    while :; do
       (
 {lock}      ) &
       wait \"$!\"
@@ -265,6 +265,7 @@ fi
 ",
             env = self.env_dir,
             drv = self.drv,
+            notice = dev_shell_notice(),
             lock = lock_exec_step(8, "dev shell"),
             holds = lock_holds_file(8, "\"$nix_env/lock\""),
         ))
@@ -304,6 +305,8 @@ fi
 if [ ! -e \"$nix_env/profile\" ]; then
   mkdir -p -- \"$nix_env\"
   {{
+{notice}  }} 8>>\"$nix_env/lock\"
+  {{
     while :; do
 {lock}      if {holds}; then break; fi
       mkdir -p -- \"$nix_env\"
@@ -319,6 +322,7 @@ rm -f -- {link}
 ln -s -- {target} {link}
 ",
             env = self.env_dir,
+            notice = dev_shell_notice(),
             lock = lock_step(8, "dev shell"),
             holds = lock_holds_file(8, "\"$nix_env/lock\""),
             drv = self.drv,
@@ -337,6 +341,16 @@ ln -s -- {target} {link}
             .arg(self.profile.clone())
             .arg(word("-c"))
     }
+}
+
+/// Says that another call builds the dev shell. The build job prints
+/// nothing of its own while it waits.
+fn dev_shell_notice() -> String {
+    wait_notice(
+        8,
+        LockKind::Exclusive,
+        "a call that builds this dev shell on the remote host",
+    )
 }
 
 #[cfg(test)]

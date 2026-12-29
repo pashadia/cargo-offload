@@ -38,7 +38,7 @@ use offload_core::{
     ReportListing, ReportMarker, RepositoryKey, ScriptCommand, ScriptStep, ShellWord, SourceSync,
     TargetArgs, TargetReport, TargetReportStep, WorktreeKey,
     dashboard::{Phase, Transfer},
-    record_cargo_run, with_compiler_cache,
+    record_cargo_run, subcommand_at, with_compiler_cache,
 };
 
 use self::{
@@ -356,6 +356,8 @@ pub struct CargoCommand {
     current_dir: PathBuf,
     relative: String,
     cargo: ScriptCommand,
+    /// The Cargo subcommand, which a call that waits for this one names.
+    subcommand: String,
     /// The arguments of `cargo` that decide its target folder (D-040).
     target_args: TargetArgs,
     /// The width of Cargo's progress bar (D-052).
@@ -491,6 +493,8 @@ impl CargoCommand {
                 .map(|arg| arg.to_str().expect("each argument quoted above is UTF-8")),
         )
         .expect("each argument quoted above, and the folder path, hold no NUL byte");
+        let texts: Vec<&str> = args.iter().filter_map(|arg| arg.to_str()).collect();
+        let subcommand = subcommand_at(&texts).map_or_else(String::new, |at| texts[at].to_owned());
         let plain = matches!(&env, ProjectEnv::Plain(_));
         let clippy = plain && args.first().is_some_and(|arg| arg == "clippy");
         let rustup_home = if plain {
@@ -521,6 +525,7 @@ impl CargoCommand {
             current_dir: current_dir.to_path_buf(),
             relative: relative.to_owned(),
             cargo: ScriptCommand::new(fixed_word("cargo")).args(words),
+            subcommand,
             target_args,
             progress,
             build_env: local.build_env.clone(),
@@ -933,6 +938,7 @@ impl CargoCommand {
         };
         let builder = builder
             .same_paths(sync.same_paths.clone())
+            .subcommand(&self.subcommand)
             .progress_width(self.progress)
             .cargo_build_env(self.build_env.clone())
             .after_command(remote_housekeeping().floor_step());

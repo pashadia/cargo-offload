@@ -27,6 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Share remote git objects and Nix dev shells across worktrees. Reuse identical target files from local sibling worktrees.
 - Sync initialized submodules, other nested repositories, and path dependencies outside the worktree, including path patches.
 - Show running and finished calls, phase steppers, transfer progress, and live Cargo output with `cargo offload tui`.
+- Say on standard error when a command waits for another one on the host, and name the running command of the same worktree.
 - Add `cargo offload gc` for old remote state, `cargo offload doctor` for setup checks, and `cargo offload skill` for coding agents.
 - Keep 10 % of the remote disk free, with a floor of at least 5 GiB and at most 50 GiB.
 - Support SHA-256 git repositories in plain mode, with git 2.29 or later on both machines.

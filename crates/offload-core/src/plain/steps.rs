@@ -7,7 +7,7 @@
 use crate::{
     QuoteError, Repair, ScriptStep, ShellWord,
     limits::{RUSTUP_CONNECT_TIMEOUT, RUSTUP_STALL_TIMEOUT},
-    transport::lock_step,
+    transport::{LockKind, lock_step, wait_notice},
 };
 
 /// The phase line of the rustup installation on standard error. The
@@ -229,11 +229,19 @@ if ! command -v rustup >/dev/null 2>&1; then
                 "  if [ ! -x \"$plain_rustup/cargo/bin/rustup\" ]; then
     mkdir -p -- \"$plain_rustup\"
     {{
-{lock}      if [ ! -x \"$plain_rustup/cargo/bin/rustup\" ]; then
+{notice}{lock}      if [ ! -x \"$plain_rustup/cargo/bin/rustup\" ]; then
 {download}      fi
     }} 8>>\"$plain_rustup/lock\"
   fi
 ",
+                notice = indented(
+                    &wait_notice(
+                        8,
+                        LockKind::Exclusive,
+                        "a call that installs rustup on the remote host",
+                    ),
+                    "      ",
+                ),
                 lock = indented(&lock_step(8, "rustup"), "      "),
                 download = indented(&download_text(), "        "),
             ),

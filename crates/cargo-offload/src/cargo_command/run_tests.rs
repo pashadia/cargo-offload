@@ -1792,5 +1792,24 @@ fn a_call_publishes_its_state_and_finishes_its_file() {
     );
 }
 
+/// A call that waits for this one names its subcommand, and nothing else of
+/// its arguments.
+#[test]
+fn the_host_knows_the_subcommand_of_a_running_call() {
+    let (fixture, _fifos) = Fixture::new();
+    fixture.in_remote_store(DRV_A);
+    let args = ["--color", "never", "check", "--features", "private"];
+
+    let (result, _) = fixture.run(&fixture.user(), &args);
+
+    assert_eq!(result.expect("call"), 0);
+    let holder = fixture
+        .remote_src()
+        .with_file_name(RemoteScript::HOLDER_FILE);
+    let holder = fs::read_to_string(holder).expect("the holder file");
+    let fields: Vec<&str> = holder.split_whitespace().collect();
+    assert_eq!((fields.len(), fields[2]), (3, "check"), "{holder:?}");
+}
+
 #[path = "programs_tests.rs"]
 mod programs;

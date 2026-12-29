@@ -697,6 +697,64 @@ pub(crate) fn lock_kind_step(fd: u8, lock: &str, kind: LockKind) -> String {
     lock_text(fd, lock, LockLaunch::Child, kind)
 }
 
+/// Prints one line on standard error when another process holds the lock on
+/// descriptor `fd`, so a lock step of `kind` right after this one would
+/// wait without a word (`docs/transport.md`, section "Waiting for a lock").
+///
+/// `message` is shell text inside double quotes, after `cargo-offload:
+/// waiting for `. The step tries the lock without a wait. A free lock is
+/// then taken, and the lock step after this one keeps it. A host with none
+/// of the tools prints nothing here; the lock step reports it.
+pub(crate) fn wait_notice(fd: u8, kind: LockKind, message: &str) -> String {
+    debug_assert!((3..=9).contains(&fd), "a single-digit descriptor");
+    let (flock, lockf, perl) = match kind {
+        LockKind::Exclusive => (
+            "flock -n",
+            "elif command -v lockf >/dev/null 2>&1; then\n  lockf -s -t 0 FD || lock_busy=1\n",
+            "LOCK_EX",
+        ),
+        LockKind::Shared => ("flock -s -n", "", "LOCK_SH"),
+        LockKind::Try => return String::new(),
+    };
+    format!(
+        "lock_busy=\n\
+         if command -v flock >/dev/null 2>&1; then\n  \
+         {flock} FD || lock_busy=1\n\
+         {lockf}\
+         elif command -v perl >/dev/null 2>&1; then\n  \
+         perl -MFcntl=:flock -e 'open(my $h, \">&=\", FD) or die \"$!\"; \
+         flock($h, {perl} | LOCK_NB) or exit 1' || lock_busy=1\n\
+         fi\n"
+    )
+    .replace("FD", &fd.to_string())
+        + &format!(
+            "if [ -n \"$lock_busy\" ]; then\n  \
+             echo \"cargo-offload: waiting for {message}\" >&2\nfi\n"
+        )
+}
+
+/// [`wait_notice`] of the workspace lock. It names the command that holds
+/// the lock and its age from the [holder file](RemoteScript::HOLDER_FILE),
+/// when the process that wrote the file still runs. A holder that just took
+/// the lock has not written it yet, and gc never does; the line then names
+/// no command.
+fn workspace_wait_notice() -> String {
+    let mut text = format!(
+        "lock_holder=\n\
+         if [ -f \"$ws/{file}\" ] && read -r lock_pid lock_start lock_name <\"$ws/{file}\" &&\n  \
+         kill -0 \"$lock_pid\" 2>/dev/null; then\n  \
+         lock_holder=\": cargo $lock_name, started $(( $(date +%s) - lock_start ))s ago\"\n\
+         fi\n",
+        file = RemoteScript::HOLDER_FILE
+    );
+    text.push_str(&wait_notice(
+        9,
+        LockKind::Exclusive,
+        "a running command of this worktree on the remote host$lock_holder",
+    ));
+    text
+}
+
 /// A condition that holds when the lock on descriptor `fd` is on the file
 /// that the path `file`, a shell expression, names now. It fails when
 /// `cargo offload gc` deleted the folder of the lock file between the open
@@ -854,6 +912,7 @@ pub struct ScriptBuilder {
     target_report: Option<TargetReportStep>,
     source_apply: Option<SourceApply>,
     after_command: Vec<ScriptStep>,
+    subcommand: Option<ShellWord>,
 }
 
 /// The step that applies the source pack, and the folder of the repository
@@ -906,6 +965,19 @@ impl ScriptBuilder {
     /// status line `ready`, and starts the command in it.
     pub fn same_paths(mut self, paths: SamePaths) -> Self {
         self.same_paths = Some(paths);
+        self
+    }
+
+    /// Names the Cargo subcommand of the call for a call that waits for this
+    /// one. A name with anything but ASCII letters, digits, `-`, and `_` is
+    /// left out, so the line of the waiting call stays one plain line.
+    pub fn subcommand(mut self, name: &str) -> Self {
+        let plain = !name.is_empty()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        self.subcommand =
+            plain.then(|| ShellWord::quote(name).expect("a checked name holds no NUL byte"));
         self
     }
 
@@ -1011,6 +1083,7 @@ impl ScriptBuilder {
             &mut text,
             &["exec 9>>\"$ws/", RemoteScript::LOCK_FILE, "\""],
         );
+        text.push_str(&workspace_wait_notice());
         text.push_str(&lock_step(9, "workspace"));
         push_line(
             &mut text,
@@ -1035,6 +1108,22 @@ impl ScriptBuilder {
                  printf '%s\\n' 1 >\"$ws/layout-version\"\n  break\nfi\ndone",
             ],
         );
+        match &self.subcommand {
+            Some(name) => push_line(
+                &mut text,
+                &[
+                    "printf '%s %s %s\\n' \"$$\" \"$(date +%s)\" ",
+                    name.as_str(),
+                    " >\"$ws/",
+                    RemoteScript::HOLDER_FILE,
+                    "\"",
+                ],
+            ),
+            None => push_line(
+                &mut text,
+                &["rm -f -- \"$ws/", RemoteScript::HOLDER_FILE, "\""],
+            ),
+        }
         let guard_redirects = match &self.source_apply {
             Some(source) => {
                 let repository = source.repository.as_str();
@@ -1043,6 +1132,11 @@ impl ScriptBuilder {
                     &mut text,
                     &["exec 6>>", repository, "/", RemoteScript::LOCK_FILE],
                 );
+                text.push_str(&wait_notice(
+                    6,
+                    LockKind::Shared,
+                    "cargo offload gc, which prunes this repository on the remote host",
+                ));
                 text.push_str(&lock_kind_step(6, "repository", LockKind::Shared));
                 " 6>&- 9>&-"
             }
@@ -1197,6 +1291,13 @@ impl RemoteScript {
     /// watcher adds one line for each heartbeat.
     pub const HEARTBEAT_FILE: &str = "heartbeats";
 
+    /// Name of the file in the workspace folder that a call writes once it
+    /// has the workspace lock: the process ID of its script, its start in
+    /// seconds of the host clock, and its [Cargo
+    /// subcommand](ScriptBuilder::subcommand). Only the line of a waiting
+    /// call reads it; the lock alone decides who runs.
+    pub const HOLDER_FILE: &str = "holder";
+
     /// Starts a script that runs `command` in `work_dir`.
     ///
     /// `workspace` is the folder of the lock and the heartbeat count; the
@@ -1223,6 +1324,7 @@ impl RemoteScript {
             target_report: None,
             source_apply: None,
             after_command: Vec::new(),
+            subcommand: None,
         }
     }
 
