@@ -370,11 +370,12 @@ rm -f -- "$ws/metadata" "$ws/cargo-stderr" "$ws/metadata-repeated"
 
 /// Records the target folder `$t` in `$ws/target`, by a rename, so a full
 /// disk leaves the earlier record and never an empty one. Only a folder
-/// with Cargo's `CACHEDIR.TAG` and its signature, not a link, counts: Cargo
+/// with Cargo's `CACHEDIR.TAG` and its signature counts, and neither the
+/// folder nor the tag may be a link. Cargo
 /// writes the tag when it creates the folder, so a call that failed before
 /// that, for example with `--target-dir` naming a source folder, records
 /// nothing, and the housekeeping never deletes that folder.
-const RECORD_TARGET: &str = r#"  if [ -f "$t/CACHEDIR.TAG" ] && [ ! -L "$t/CACHEDIR.TAG" ] && IFS= read -r tl <"$t/CACHEDIR.TAG" \
+const RECORD_TARGET: &str = r#"  if [ ! -L "$t" ] && [ -f "$t/CACHEDIR.TAG" ] && [ ! -L "$t/CACHEDIR.TAG" ] && IFS= read -r tl <"$t/CACHEDIR.TAG" \
     && [ "${tl#Signature: 8a477f597d28d172789f06886806bc55}" != "$tl" ]; then
     if printf '%s\n' "$t" >"$ws/target.new"; then mv -f -- "$ws/target.new" "$ws/target"; \
     else rm -f -- "$ws/target.new"; fi

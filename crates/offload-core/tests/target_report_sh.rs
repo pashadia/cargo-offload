@@ -792,6 +792,7 @@ fn only_a_folder_that_cargo_made_is_recorded() {
         ("no tag", None, false),
         ("another signature", Some("Signature: 0000\n"), false),
         ("a tag that is a link", Some(""), false),
+        ("a target folder that is a link", Some("link"), false),
         ("the tag of Cargo", Some(CARGO_TAG), true),
     ] {
         println!("step: {name}");
@@ -801,6 +802,13 @@ fn only_a_folder_that_cargo_made_is_recorded() {
         stamped(&crates.join("app/src/main.rs"), OLD);
         match tag {
             None => {}
+            Some("link") => {
+                let real = root.join("real");
+                stamped(&real.join("app/src/main.rs"), OLD);
+                fs::write(real.join("CACHEDIR.TAG"), CARGO_TAG).expect("tag");
+                fs::remove_dir_all(&crates).expect("sources");
+                symlink(&real, &crates).expect("link");
+            }
             Some("") => {
                 fs::write(root.join("tag"), CARGO_TAG).expect("tag");
                 symlink(root.join("tag"), crates.join("CACHEDIR.TAG")).expect("link");

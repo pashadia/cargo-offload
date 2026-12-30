@@ -214,8 +214,10 @@ const MEASURE_AWK: &str = "NR == 2 && $2 ~ /^[0-9]+$/ && $4 ~ /^[0-9]+$/ { f = i
 /// - `hk_workspaces`: `<time> <key>` for each workspace, the least recently
 ///   used first: the file time of its `last-use`, else of its folder.
 /// - `hk_target <workspace>`: the target folder that its last report named,
-///   when it lies inside its work tree; the record holds the physical path
-///   of the work tree, as `root` does.
+///   when it lies inside its work tree and holds Cargo's `CACHEDIR.TAG`
+///   with its signature, not as a link; the record holds the physical path
+///   of the work tree, as `root` does. The tag keeps a source folder that
+///   an older version recorded after a failed call from being deleted.
 /// - `hk_alive <key>`: the workspace exists, and this run has not deleted
 ///   it, or would not in a dry run (`hk_gone`).
 /// - `hk_floor <current key>`: the floor of D-048. `hk_run` is `check` for
@@ -238,7 +240,9 @@ hk_workspaces() {
 }
 hk_target() {
   hk_t=$(cat -- "$1/target" 2>/dev/null) && hk_t=$(CDPATH= cd -- "$hk_t" 2>/dev/null && pwd -P) || return 1
-  case $hk_t in "$1"/src/?*) printf '%s\n' "$hk_t" ;; *) return 1 ;; esac
+  case $hk_t in "$1"/src/?*) ;; *) return 1 ;; esac
+  [ -f "$hk_t/CACHEDIR.TAG" ] && [ ! -L "$hk_t/CACHEDIR.TAG" ] && IFS= read -r hk_l <"$hk_t/CACHEDIR.TAG" || return 1
+  case $hk_l in 'Signature: 8a477f597d28d172789f06886806bc55'*) printf '%s\n' "$hk_t" ;; *) return 1 ;; esac
 }
 hk_alive() {
   [ -d "$root/ws/$1" ] || return 1

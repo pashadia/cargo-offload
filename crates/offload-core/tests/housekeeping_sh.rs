@@ -11,7 +11,10 @@
 use std::{
     fs::{self, File, FileTimes, OpenOptions},
     io::{BufRead, BufReader, Read, Write},
-    os::unix::{fs::MetadataExt, process::CommandExt},
+    os::unix::{
+        fs::{MetadataExt, symlink},
+        process::CommandExt,
+    },
     path::{Path, PathBuf},
     process::{Child, ChildStdout, Command, Output, Stdio},
     slice,
@@ -34,6 +37,9 @@ use support::ProcessGroup;
 const NOW: u64 = 2_000_000_000;
 const DAY: u64 = 24 * 60 * 60;
 const GIB_IN_KIB: u64 = 1 << 20;
+
+/// The `CACHEDIR.TAG` that Cargo writes into a target folder it creates.
+const CARGO_TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n# cargo\n";
 
 fn word(value: &str) -> ShellWord {
     ShellWord::quote(value).expect("test values have no NUL byte")
@@ -161,6 +167,7 @@ impl Host {
         let target = ws.join("src").join("target");
         fs::create_dir_all(target.join("debug")).expect("target");
         fs::write(target.join("debug").join("app"), b"binary").expect("artifact");
+        fs::write(target.join("CACHEDIR.TAG"), CARGO_TAG).expect("tag");
         fs::write(ws.join("target"), format!("{}\n", target.display())).expect("record");
         fs::write(ws.join("layout-version"), "1\n").expect("current layout");
         fs::write(ws.join("last-use"), b"").expect("last-use");
@@ -643,6 +650,39 @@ fn the_floor_check_keeps_a_source_folder_that_a_failed_call_named() {
 
     assert!(source.exists(), "the sources stay");
     assert!(!target.exists(), "the recorded target folder goes");
+}
+
+/// A record that an older version wrote after a failed call can name a
+/// source folder. The floor check deletes only a recorded folder with
+/// Cargo's `CACHEDIR.TAG` and its signature, not as a link.
+#[test]
+fn the_floor_check_keeps_a_recorded_folder_without_the_tag_of_cargo() {
+    let host = Host::new();
+    let current = key('c');
+    let [untagged, other_signature, linked_tag, tagged] = ['a', 'b', 'd', 'e'].map(|digit| {
+        let ws = host.workspace_dir(&key(digit));
+        host.workspace(&key(digit), 5 * DAY);
+        let crates = ws.join("src/crates");
+        fs::create_dir_all(crates.join("app/src")).expect("sources");
+        fs::write(crates.join("app/src/main.rs"), b"fn main() {}\n").expect("source");
+        fs::write(ws.join("target"), format!("{}\n", crates.display())).expect("record");
+        crates
+    });
+    fs::write(other_signature.join("CACHEDIR.TAG"), "Signature: 0000\n").expect("tag");
+    let tag = linked_tag.with_file_name("tag");
+    fs::write(&tag, CARGO_TAG).expect("tag");
+    symlink(&tag, linked_tag.join("CACHEDIR.TAG")).expect("link");
+    fs::write(tagged.join("CACHEDIR.TAG"), CARGO_TAG).expect("tag");
+    host.disk(100 * GIB_IN_KIB, GIB_IN_KIB, 0, &[]);
+    fs::create_dir_all(host.workspace_dir(&current).join("src")).expect("current");
+    let call = FloorCall { host, current };
+
+    call.run();
+
+    assert!(untagged.exists(), "no tag");
+    assert!(other_signature.exists(), "another signature");
+    assert!(linked_tag.exists(), "a tag that is a link");
+    assert!(!tagged.exists(), "the tag of Cargo");
 }
 
 #[test]
