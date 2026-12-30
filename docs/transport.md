@@ -17,6 +17,8 @@ The tool owns one multiplexed connection for each host:
 
 Every `ssh` call ends its options with `--` before the host, and the client rejects a host that is empty or starts with `-` (D-030).
 
+When no connection is open, the client opens it with `ssh -f … true`. Several commands that start at the same moment each open one, but only one gets the control socket. The others print `ControlSocket … already exists, disabling multiplexing`, and their connections close at once. No command waits for another one. `ssh -fN` would leave the others open: no command uses them, and `ControlPersist` does not apply to them.
+
 rsync and `nix copy` reuse the same connection, as transfer calls without agent forwarding.
 
 - `nix copy` takes the options in `NIX_SSHOPTS` and puts the host itself before them, so these options have no `--`.

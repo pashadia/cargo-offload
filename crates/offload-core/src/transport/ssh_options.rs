@@ -120,8 +120,9 @@ pub enum SshCall {
     Cargo,
     /// Artifact transfer and `nix copy`: no agent forwarding.
     Transfer,
-    /// Opens the shared connection in the background (`-fN`), with
-    /// `ForwardAgent=yes` when the client opted in.
+    /// Opens the shared connection in the background (`-f`), with
+    /// [`OPEN_MASTER_COMMAND`], and with `ForwardAgent=yes` when the client
+    /// opted in.
     OpenMaster,
     /// Asks the local master whether it runs (`-O check`). It does not
     /// contact the remote host.
@@ -216,14 +217,23 @@ impl SshOptions {
             SshCall::Cargo if self.forward_agent => &["-T", "-A"],
             SshCall::Cargo => &["-T", "-o", "ForwardAgent=no"],
             SshCall::Transfer => &["-o", "ForwardAgent=no"],
-            SshCall::OpenMaster if self.forward_agent => &["-f", "-N", "-o", "ForwardAgent=yes"],
-            SshCall::OpenMaster => &["-f", "-N", "-o", "ForwardAgent=no"],
+            SshCall::OpenMaster if self.forward_agent => &["-f", "-o", "ForwardAgent=yes"],
+            SshCall::OpenMaster => &["-f", "-o", "ForwardAgent=no"],
             SshCall::CheckMaster => &["-O", "check"],
         };
         args.extend(call_args.iter().map(|&arg| arg.to_owned()));
         args
     }
 }
+
+/// The remote command of [`SshCall::OpenMaster`].
+///
+/// When several calls open the connection at the same moment, only one can
+/// listen on the control socket. `ssh` turns multiplexing off for the
+/// others, so nothing uses their connections and `ControlPersist` does not
+/// end them: with `-N` they stayed open until the network or the host went
+/// away. With a command they end with it.
+pub const OPEN_MASTER_COMMAND: &str = "true";
 
 /// The variable of [`RSYNC_SHELL`] that holds the `ssh` options, from
 /// [`SshOptions::joined_options`].

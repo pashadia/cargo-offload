@@ -10,7 +10,8 @@ use std::{
 };
 
 use offload_core::{
-    BOOTSTRAP_COMMAND, RSYNC_SHELL, RSYNC_SHELL_HOST, RSYNC_SHELL_OPTIONS, SshCall, SshOptions,
+    BOOTSTRAP_COMMAND, OPEN_MASTER_COMMAND, RSYNC_SHELL, RSYNC_SHELL_HOST, RSYNC_SHELL_OPTIONS,
+    SshCall, SshOptions,
 };
 
 use crate::{
@@ -72,13 +73,16 @@ impl SshSession {
         Ok(status.success())
     }
 
-    /// `ssh -fN` returns after the authentication; the master then runs in
+    /// `ssh -f` returns after the authentication; the master then runs in
     /// the background. Standard error stays the terminal, for prompts and
-    /// errors of `ssh`.
+    /// errors of `ssh`. Standard output is that of Cargo, so nothing that the
+    /// login shell of the host prints may go there.
     fn open_master(&self) -> Result<(), SessionError> {
         let status = self
             .ssh(SshCall::OpenMaster)
+            .arg(OPEN_MASTER_COMMAND)
             .stdin(Stdio::null())
+            .stdout(Stdio::null())
             .status()
             .map_err(SessionError::Spawn)?;
         if !status.success() {
@@ -161,7 +165,7 @@ pub enum SessionError {
     LocalState(LocalStateError),
     /// `ssh` did not start.
     Spawn(io::Error),
-    /// `ssh -fN` failed; `ssh` printed the reason on standard error.
+    /// `ssh -f` failed; `ssh` printed the reason on standard error.
     OpenMaster(ExitStatus),
 }
 
