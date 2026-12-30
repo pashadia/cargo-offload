@@ -305,7 +305,9 @@ fn push_words(text: &mut String, words: &[&str]) {
 /// Runs the command (`"$@"`), then `cargo metadata --no-deps
 /// --format-version 1` with `args` in the same environment and folder, with
 /// both of its outputs on descriptor 4, and exits with the exit code of the
-/// command. Only the wrapper holds descriptor 4. `tee` streams Cargo's
+/// command. The exit code comes back through a pipe on descriptor 5, not
+/// through a file, so a command that fills the disk of the workspace keeps
+/// its code. Only the wrapper holds descriptor 4. `tee` streams Cargo's
 /// standard error unchanged and captures it for an exact comparison with
 /// the metadata output; descriptor 3 keeps Cargo's standard output out of
 /// that pipeline. `cargo metadata` runs without colors, so its error reaches
@@ -315,8 +317,8 @@ fn metadata_wrapper(args: &[String]) -> String {
     let mut text = String::from(
         r#"ws=$(readlink /proc/self/fd/4)
 ws=${ws%/*}
-{ { "$@" 4>&- 2>&1 1>&3; printf '%s\n' "$?" >"$ws/cargo-status"; } | tee "$ws/cargo-stderr" 4>&- >&2
-rc=$(cat "$ws/cargo-status")
+{
+rc=$({ { "$@" 4>&- 5>&- 2>&1 1>&3; printf '%s\n' "$?" >&5; } | tee "$ws/cargo-stderr" 4>&- 5>&- >&2; } 5>&1)
 CARGO_TERM_COLOR=never cargo metadata --no-deps --format-version 1"#,
     );
     for arg in args {
@@ -331,7 +333,6 @@ if [ "$rc" -ne 0 ] && cmp -s "$ws/cargo-stderr" "$ws/metadata"; then
 else
   rm -f -- "$ws/metadata-repeated"
 fi
-rm -f -- "$ws/cargo-status"
 exit "$rc"
 } 3>&1"#,
     );

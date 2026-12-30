@@ -38,6 +38,9 @@ use support::ProcessGroup;
 
 const OLD: &str = "200001010000";
 
+/// The `CACHEDIR.TAG` that Cargo writes into a target folder it creates.
+const CARGO_TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n# cargo\n";
+
 /// The call times: an earlier call whose sync finished, an earlier call
 /// without a finished sync, and this call.
 const SYNCED_CALL: u64 = 5;
@@ -666,19 +669,31 @@ if [ -e "$1/target" ]; then cat "$1/target" >"$2"; fi
 if [ -e "$1/target.new" ]; then echo leftover >>"$2"; fi
 exit "$rc""#;
 
-/// Runs a call whose command fills the disk of the workspace, and returns
-/// the record of the target folder after it, `None` without a record.
-/// `earlier` is the record of an earlier call. `None` for the whole result
-/// when this host gives a user no mount namespace.
-fn record_after_a_full_disk(earlier: &str) -> Option<Option<String>> {
+/// What a call on a full disk left: the record of the target folder after
+/// it, `None` without a record, and the exit code of the script.
+struct FullDiskCall {
+    record: Option<String>,
+    code: Option<i32>,
+    stderr: String,
+}
+
+/// Runs a call whose command fills the disk of the workspace and then exits
+/// with `code`, with the target arguments `args`. `earlier` is the record
+/// of an earlier call. `None` when this host gives a user no mount
+/// namespace. The command exits with 98 when the disk still takes a write.
+fn call_on_a_full_disk(args: TargetArgs, code: i32, earlier: &str) -> Option<FullDiskCall> {
     let temp = TempDir::new().expect("temp dir");
     let root = fs::canonicalize(temp.path()).expect("canonical");
     let (tree, ws) = (root.join("tree"), root.join("ws"));
     fs::create_dir_all(tree.join("out")).expect("target");
+    fs::write(tree.join("out/CACHEDIR.TAG"), CARGO_TAG).expect("tag");
     fs::create_dir(&ws).expect("workspace");
     let fill = ScriptCommand::new(word("sh"))
         .arg(word("-c"))
-        .arg(word("cat /dev/zero >\"$1/fill\" 2>/dev/null || :"))
+        .arg(word(&format!(
+            "cat /dev/zero >\"$1/fill\" 2>/dev/null; \
+             if printf x >\"$1/probe\" 2>/dev/null; then exit 98; fi; exit {code}"
+        )))
         .arg(word("sh"))
         .arg(path_word(&ws));
     let script = RemoteScript::builder(path_word(&ws), path_word(&tree), fill)
@@ -687,7 +702,7 @@ fn record_after_a_full_disk(earlier: &str) -> Option<Option<String>> {
             path_word(&tree),
             CallTime::from_nanos(THIS_CALL),
             None,
-            TargetArgs::parse("", ["build", "--target-dir", "out"]).expect("args"),
+            args,
             ManifestScope::None,
         ))
         .build();
@@ -708,16 +723,30 @@ fn record_after_a_full_disk(earlier: &str) -> Option<Option<String>> {
     let output = child.wait_with_output().expect("wait");
     group.disarm();
     drop(stdin);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     if output.status.code() == Some(99) || stderr.contains("unshare: ") {
         return None;
     }
     sent.expect("write script");
+    Some(FullDiskCall {
+        record: fs::read_to_string(record).ok(),
+        code: output.status.code(),
+        stderr,
+    })
+}
+
+/// A call with `--target-dir out` whose command fills the disk and exits
+/// with 0; the record of the target folder after it, `None` without one.
+fn record_after_a_full_disk(earlier: &str) -> Option<Option<String>> {
+    let args = TargetArgs::parse("", ["build", "--target-dir", "out"]).expect("args");
+    let call = call_on_a_full_disk(args, 0, earlier)?;
+    assert_eq!(call.code, Some(0), "{}", call.stderr);
     assert!(
-        stderr.contains("rror") || stderr.contains("No space left"),
-        "the disk was full while the script wrote: {output:?}"
+        call.stderr.contains("rror") || call.stderr.contains("No space left"),
+        "the disk was full while the script wrote: {}",
+        call.stderr
     );
-    Some(fs::read_to_string(record).ok())
+    Some(call.record)
 }
 
 /// A disk that is full while the script records the target folder leaves
@@ -736,4 +765,16 @@ fn a_full_disk_leaves_no_empty_record_of_the_target_folder() {
         later == "/earlier/target\n" || later.ends_with("/tree/out\n"),
         "the later call left {later:?}"
     );
+}
+
+/// The exit code of Cargo reaches the client when Cargo filled the disk of
+/// the workspace, also through the wrapper that runs `cargo metadata`
+/// after it: a file for the code would stay empty there.
+#[test]
+fn a_full_disk_keeps_the_exit_code_of_cargo() {
+    let Some(call) = call_on_a_full_disk(TargetArgs::default(), 101, "") else {
+        eprintln!("skipped: no mount namespace for a user on this host");
+        return;
+    };
+    assert_eq!(call.code, Some(101), "{}", call.stderr);
 }

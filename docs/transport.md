@@ -50,7 +50,7 @@ The script runs these steps in this order:
 7. Terminal exports: set the Cargo terminal variables. See [Terminal](#terminal).
 8. `ready`: reset the heartbeat count and print the status line `ready` with the path method.
 9. Call marker: with target tracking, remove the call markers up to the last finished sync, then create the marker of this call, `$ws/calls/<T>`, as a new file (see [Timestamps](target-sync.md#timestamps)), and open descriptor 4 on `$ws/metadata`.
-10. Command: start the command with its prefix, for example an environment wrapper, as an asynchronous list, in the selected path method. With target tracking, a wrapper `sh` runs the command with descriptor 4 closed, then `cargo metadata --no-deps --format-version 1` with both outputs on descriptor 4, and exits with the exit code of the command (D-040).
+10. Command: start the command with its prefix, for example an environment wrapper, as an asynchronous list, in the selected path method. With target tracking, a wrapper `sh` runs the command with descriptor 4 closed, then `cargo metadata --no-deps --format-version 1` with both outputs on descriptor 4, and exits with the exit code of the command (D-040). The code reaches the wrapper through a pipe, not a file, so a command that fills the disk of the workspace keeps it.
 11. Watcher: stop the call at end of standard input.
 12. Watchdog: stop the call when the heartbeat stops (D-027).
 13. Target finalization: after the command exits, settle its units and print the [target report](#target-report). A lightweight call omits only the file manifest from that report (D-060).
