@@ -9,7 +9,11 @@ use std::{
     fmt::{self, Display, Formatter, Write},
 };
 
-use super::file_times::{FileTimes, TimeScope};
+use super::{
+    build_record::{self, REWRITE_TIME},
+    call_times::CallTime,
+    file_times::{FileTimes, TimeScope},
+};
 use crate::{
     QuoteError, Repair, RepositoryKey, ScriptBuilder, ScriptCommand, ScriptStep, ShellWord,
     WorktreeKey,
@@ -269,6 +273,8 @@ pub struct SourceSync {
     version: ShellWord,
     last_use: ShellWord,
     offload_ref: ShellWord,
+    /// T of the call, when the client knows it.
+    call: Option<CallTime>,
 }
 
 impl SourceSync {
@@ -315,7 +321,18 @@ impl SourceSync {
             last_use: ShellWord::quote(&format!("{workspace}/last-use"))?,
             workspace: ShellWord::quote(&workspace)?,
             offload_ref: ShellWord::quote(&format!("refs/offload/{}", worktree.as_str()))?,
+            call: None,
         })
+    }
+
+    /// The sync of the call whose snapshot started at `call`. A file that
+    /// the checkout writes and that cannot take its local time then gets
+    /// this time, so the units that this call builds from it are fresh for
+    /// the next one.
+    #[must_use]
+    pub const fn at(mut self, call: CallTime) -> Self {
+        self.call = Some(call);
+        self
     }
 
     /// The workspace folder, for [`RemoteScript::builder`](crate::RemoteScript::builder):
@@ -456,7 +473,12 @@ impl SourceSync {
     /// - The checkout writes the bytes of the snapshot, which are the local
     ///   bytes: no attribute and no line-ending setting of the host applies
     ///   (see [`RAW_GIT`]).
-    /// - Each file of `times` gets its local time. After the times of all
+    /// - A file that the checkout writes gets a time after everything that
+    ///   an earlier call built, so Cargo never takes a unit of its older
+    ///   content for fresh, whatever its local time is (see
+    ///   [`build_record`]).
+    /// - Each file of `times` whose local time is late enough for that gets
+    ///   it; before the first build, each file does. After the times of all
     ///   files, the version file records it, so later calls send only the
     ///   times of changed files.
     /// - With an `outside` tree, `outside/` of the workspace gets it in the
@@ -488,6 +510,7 @@ impl SourceSync {
             alternate = self.alternate,
             tree_config = self.object_format.worktree_config(),
         );
+        build_record::push_read(&mut text, &self.work_dir, self.call);
         self.checkout(
             &mut text,
             &self.tree_index,
@@ -520,6 +543,9 @@ impl SourceSync {
             )
             .expect("writing to a String cannot fail"),
         }
+        if let Some(call) = self.call {
+            build_record::push_call(&mut text, call);
+        }
         match times.scope() {
             TimeScope::All => {
                 writeln!(text, "printf '%s\\n' {WORKSPACE_VERSION} >{}", self.version)
@@ -546,17 +572,42 @@ impl SourceSync {
         commit: &ShellWord,
         times: &FileTimes,
     ) {
-        let git_dir = &self.git_dir;
+        let tree_git = format!("GIT_WORK_TREE={work_dir} {RAW_GIT} {}", self.git_dir);
+        let git = format!("GIT_INDEX_FILE={index} {tree_git}");
+        // The files that `read-tree` writes: their content or their status
+        // differs from the snapshot. The list stays until they have their
+        // times, so the checkout after a cut-off one sets them. `diff-index`
+        // reads the index from the work tree, so it needs the full path; the
+        // relative paths of the script start in the home folder.
+        let rewritten = format!("{index}.rewritten");
         writeln!(
             text,
-            "GIT_INDEX_FILE={index} GIT_WORK_TREE={work_dir} {RAW_GIT} {git_dir} \
-             read-tree --reset -u {commit}"
+            "GIT_INDEX_FILE=\"$PWD\"/{index} {tree_git} diff-index -z --name-only {commit} -- >>{rewritten}\n\
+             {git} read-tree --reset -u {commit}\n\
+             if [ -z \"$src_new\" ] && [ -s {rewritten} ]; then\n  \
+             (cd -- {work_dir} && xargs -0 touch -c -h -m -r {REWRITE_TIME} --) \
+             <{rewritten}"
         )
         .expect("writing to a String cannot fail");
         if times.is_empty() {
+            writeln!(
+                text,
+                "  {git} update-index -q --refresh\nfi\nrm -f -- {rewritten}"
+            )
+            .expect("writing to a String cannot fail");
             return;
         }
-        times.push_touches(text, work_dir);
+        text.push_str("fi\n");
+        match times.scope() {
+            // After a build, only a repair sends the times of all files. A
+            // file that the checkout did not write keeps its time.
+            TimeScope::All => {
+                text.push_str("if [ -n \"$src_new\" ]; then\n");
+                times.push_touches(text, work_dir);
+                text.push_str("fi\n");
+            }
+            TimeScope::Changed => times.push_touches_after(text, work_dir, "src_keep"),
+        }
         // The new times make the index entries of these files stale, and
         // `read-tree --reset -u` writes a file with a stale entry again,
         // which would give it the time of the next checkout. The refresh
@@ -564,8 +615,7 @@ impl SourceSync {
         // from failing on a file that differs from the index.
         writeln!(
             text,
-            "GIT_INDEX_FILE={index} GIT_WORK_TREE={work_dir} {RAW_GIT} {git_dir} \
-             update-index -q --refresh"
+            "{git} update-index -q --refresh\nrm -f -- {rewritten}"
         )
         .expect("writing to a String cannot fail");
     }

@@ -151,6 +151,8 @@ All remote state lives under `~/.cache/cargo-offload/`. Shared parts serve all w
     run-bin/                the recorder that stands in as the runner of `cargo run` (D-070)
     settled, settled-units  calls whose units have their T, and each such unit with its T (D-043)
     target                  target folder of the last report (D-043)
+    last-build, unsettled   a time that no unit is newer than, and whether units can still have times of the host clock
+    source-time             empty file with the time for the files that the checkout writes
     version                 the work tree has had the local times of all files (D-043)
     hashes                  content hash cache of the target sync: inode, size, and file time of each file of the target, with its SHA-256 (D-019)
     env -> ../../envs/v1/<derivation hash>/profile

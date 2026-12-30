@@ -124,6 +124,20 @@ impl FileTimes {
         self.groups.is_empty()
     }
 
+    /// As [`Self::push_touches`], but only the times later than the shell
+    /// variable `keep`, in nanoseconds since the Unix epoch.
+    pub(crate) fn push_touches_after(&self, text: &mut String, work_dir: &ShellWord, keep: &str) {
+        for (nanos, paths) in &self.groups {
+            text.push_str(&format!("if [ {nanos} -gt \"${keep}\" ]; then\n"));
+            let group = Self {
+                scope: self.scope,
+                groups: BTreeMap::from([(*nanos, paths.clone())]),
+            };
+            group.push_touches(text, work_dir);
+            text.push_str("fi\n");
+        }
+    }
+
     /// Sets each file below `work_dir` to its time, in a subshell that
     /// changes into `work_dir`. `-c` creates no missing file, `-m` sets
     /// the modification time only, which Cargo compares.

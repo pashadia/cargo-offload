@@ -903,9 +903,12 @@ impl CargoCommand {
             );
         }
         let builder = RemoteScript::builder(self.sync.workspace(), self.work_dir.clone(), command);
-        let builder = self
-            .sync
-            .apply_to(builder, &sync.plan, &sync.times, sync.outside.as_ref());
+        let builder = self.sync.clone().at(sync.call).apply_to(
+            builder,
+            &sync.plan,
+            &sync.times,
+            sync.outside.as_ref(),
+        );
         let builder = match env {
             CallEnv::Nix(dev_shell) => {
                 let nix = NixSteps::new(REMOTE_ROOT, &self.worktree, dev_shell.drv())
