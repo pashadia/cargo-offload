@@ -21,8 +21,8 @@ use std::{
 };
 
 use offload_core::{
-    BOOTSTRAP_COMMAND, GcRun, HostClock, Housekeeping, RemoteScript, ScriptCommand, ScriptStep,
-    ShellWord,
+    BOOTSTRAP_COMMAND, CallTime, GcRun, HostClock, Housekeeping, ManifestScope, RemoteScript,
+    ReportMarker, ScriptCommand, ScriptStep, ShellWord, TargetArgs, TargetReportStep,
     limits::{GC_UNUSED_AGE, free_floor},
 };
 use tempfile::TempDir;
@@ -594,6 +594,55 @@ fn the_floor_check_deletes_the_least_recently_used_targets_of_other_free_workspa
         "a floor that holds removes the record"
     );
     assert!(stderr.starts_with("cargo-offload: the disk of the remote host has 1.0 KiB free"));
+}
+
+/// A call whose `--target-dir` names a source folder and whose Cargo
+/// fails before it writes there, for example on a missing manifest, does
+/// not make that folder the target of its workspace: a later floor check
+/// deletes the recorded target folder and keeps the sources.
+#[test]
+fn the_floor_check_keeps_a_source_folder_that_a_failed_call_named() {
+    let host = Host::new();
+    let (current, other) = (key('c'), key('a'));
+    let target = host.workspace(&other, 5 * DAY);
+    let ws = host.workspace_dir(&other);
+    let source = ws.join("src/crates/app/src/main.rs");
+    fs::create_dir_all(source.parent().expect("a folder")).expect("sources");
+    fs::write(&source, b"fn main() {}\n").expect("source");
+    let fails = ScriptCommand::new(word("sh")).arg(word("-c")).arg(word(
+        "echo 'error: manifest path `missing.toml` does not exist' >&2; exit 101",
+    ));
+    let args = TargetArgs::parse(
+        "",
+        [
+            "build",
+            "--target-dir",
+            "crates",
+            "--manifest-path",
+            "missing.toml",
+        ],
+    )
+    .expect("args");
+    let script = RemoteScript::builder(path_word(&ws), path_word(&ws.join("src")), fails)
+        .target_report(TargetReportStep::new(
+            ReportMarker::new([0x5a; 16]),
+            path_word(&ws.join("src")),
+            CallTime::from_nanos(30),
+            None,
+            args,
+            ManifestScope::None,
+        ))
+        .build();
+    let output = host.run(&script);
+    assert_eq!(output.status.code(), Some(101), "{output:?}");
+    host.disk(100 * GIB_IN_KIB, GIB_IN_KIB, 0, &[]);
+    fs::create_dir_all(host.workspace_dir(&current).join("src")).expect("current");
+    let call = FloorCall { host, current };
+
+    call.run();
+
+    assert!(source.exists(), "the sources stay");
+    assert!(!target.exists(), "the recorded target folder goes");
 }
 
 #[test]

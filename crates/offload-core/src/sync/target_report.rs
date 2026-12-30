@@ -221,9 +221,8 @@ impl TargetReportStep {
     /// Before the listing, the units of this call get its T on the remote
     /// host as well, so the next remote Cargo sees an edit made during this
     /// build as newer than its unit (D-043). The script then adds this call
-    /// to `$ws/settled` and records the target folder in `$ws/target`, by a
-    /// rename, so a full disk leaves the earlier record and never an empty
-    /// one.
+    /// to `$ws/settled` and records the target folder in `$ws/target` when
+    /// Cargo made it (see [`RECORD_TARGET`]).
     ///
     /// Cargo names its folder as it sees it: in the namespace below the
     /// local worktree `namespace_worktree`, else below the remote work
@@ -271,10 +270,9 @@ impl TargetReportStep {
         push_words(
             text,
             &[
-                "if [ -n \"$t\" ]; then\n  \
-                 if printf '%s\\n' \"$t\" >\"$ws/target.new\"; then mv -f -- \"$ws/target.new\" \"$ws/target\"; \
-                 else rm -f -- \"$ws/target.new\"; fi\n  \
-                 if settle_units ",
+                "if [ -n \"$t\" ]; then\n",
+                RECORD_TARGET,
+                "  if settle_units ",
                 &call,
                 " \"$t\"; then printf '%s\\n' ",
                 &call,
@@ -368,6 +366,19 @@ else
   printf 'target-outside %s\n' "$td"
 fi
 rm -f -- "$ws/metadata" "$ws/cargo-stderr" "$ws/metadata-repeated"
+"#;
+
+/// Records the target folder `$t` in `$ws/target`, by a rename, so a full
+/// disk leaves the earlier record and never an empty one. Only a folder
+/// with Cargo's `CACHEDIR.TAG` and its signature, not a link, counts: Cargo
+/// writes the tag when it creates the folder, so a call that failed before
+/// that, for example with `--target-dir` naming a source folder, records
+/// nothing, and the housekeeping never deletes that folder.
+const RECORD_TARGET: &str = r#"  if [ -f "$t/CACHEDIR.TAG" ] && [ ! -L "$t/CACHEDIR.TAG" ] && IFS= read -r tl <"$t/CACHEDIR.TAG" \
+    && [ "${tl#Signature: 8a477f597d28d172789f06886806bc55}" != "$tl" ]; then
+    if printf '%s\n' "$t" >"$ws/target.new"; then mv -f -- "$ws/target.new" "$ws/target"; \
+    else rm -f -- "$ws/target.new"; fi
+  fi
 "#;
 
 /// The call markers, then each profile folder of `$t` with its units since

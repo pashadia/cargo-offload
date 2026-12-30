@@ -305,6 +305,7 @@ fn the_report_gives_each_unit_the_call_that_wrote_it() {
         for path in this_call.iter().chain(&kept).chain(&kept_units) {
             stamped(&target.join(path), OLD);
         }
+        fs::write(target.join("CACHEDIR.TAG"), CARGO_TAG).expect("tag");
         for path in kept_units {
             fs::File::options()
                 .write(true)
@@ -777,4 +778,69 @@ fn a_full_disk_keeps_the_exit_code_of_cargo() {
         return;
     };
     assert_eq!(call.code, Some(101), "{}", call.stderr);
+}
+
+/// Only a folder that Cargo made, with its `CACHEDIR.TAG` and the
+/// signature, replaces the record of the target folder. A call that failed
+/// before Cargo wrote into the folder, such as one with `--target-dir`
+/// naming a source folder, leaves the earlier record, so the housekeeping
+/// never takes that folder for a target.
+#[test]
+fn only_a_folder_that_cargo_made_is_recorded() {
+    let earlier = "/earlier/target\n";
+    for (name, tag, recorded) in [
+        ("no tag", None, false),
+        ("another signature", Some("Signature: 0000\n"), false),
+        ("a tag that is a link", Some(""), false),
+        ("the tag of Cargo", Some(CARGO_TAG), true),
+    ] {
+        println!("step: {name}");
+        let temp = TempDir::new().expect("temp dir");
+        let root = fs::canonicalize(temp.path()).expect("canonical");
+        let crates = root.join("crates");
+        stamped(&crates.join("app/src/main.rs"), OLD);
+        match tag {
+            None => {}
+            Some("") => {
+                fs::write(root.join("tag"), CARGO_TAG).expect("tag");
+                symlink(root.join("tag"), crates.join("CACHEDIR.TAG")).expect("link");
+            }
+            Some(text) => fs::write(crates.join("CACHEDIR.TAG"), text).expect("tag"),
+        }
+        fs::create_dir(root.join("ws")).expect("workspace");
+        fs::write(root.join("ws/target"), earlier).expect("earlier record");
+        let fails = ScriptCommand::new(word("sh")).arg(word("-c")).arg(word(
+            "echo 'error: manifest path `missing.toml` does not exist' >&2; exit 101",
+        ));
+        let args = TargetArgs::parse(
+            "",
+            [
+                "build",
+                "--target-dir",
+                "crates",
+                "--manifest-path",
+                "missing.toml",
+            ],
+        )
+        .expect("args");
+
+        let (_, report) = run_code(
+            &root,
+            fails,
+            args,
+            &Metadata::Fails("error: not called"),
+            RemoteRsync::Present,
+            101,
+        );
+
+        assert_eq!(report.target(), &CargoTarget::Worktree("crates".to_owned()));
+        let record = fs::read_to_string(root.join("ws/target")).expect("record");
+        let expected = if recorded {
+            format!("{}\n", crates.display())
+        } else {
+            earlier.to_owned()
+        };
+        assert_eq!(record, expected);
+        assert!(crates.join("app/src/main.rs").exists());
+    }
 }
