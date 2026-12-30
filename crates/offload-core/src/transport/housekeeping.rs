@@ -10,7 +10,9 @@
 //! for the same files: 9 for a workspace or dev shell lock, 6 for a
 //! repository lock, and 5 for the lock of the floor check.
 
-use super::remote_script::{LockKind, RemoteScript, ScriptStep, lock_kind_step, wait_notice};
+use super::remote_script::{
+    LockKind, RemoteScript, ScriptStep, lock_holds_file, lock_kind_step, wait_notice,
+};
 use crate::{
     ShellWord,
     limits::{FREE_FLOOR_MAX, FREE_FLOOR_MIN, FREE_FLOOR_PERCENT, GC_UNUSED_AGE},
@@ -184,6 +186,12 @@ fn prelude(floor_lock: LockKind) -> String {
          ( : >>\"$1\" ) 2>/dev/null || return 1\n  exec 9>>\"$1\"\n",
     );
     text.push_str(&lock_kind_step(9, "workspace or dev shell", LockKind::Try));
+    // Another process can delete the folder between the open and the lock,
+    // and a new call then makes it again with a lock file of its own.
+    text.push_str(&format!(
+        "[ $? -eq 0 ] && {{ {}; }}\n",
+        lock_holds_file(9, "\"$1\"")
+    ));
     text.push_str("}\nhk_floor_lock() {\n");
     text.push_str(&wait_notice(5, floor_lock, "a running free space check"));
     text.push_str(&lock_kind_step(5, "free space floor", floor_lock));
@@ -220,6 +228,11 @@ const MEASURE_AWK: &str = "NR == 2 && $2 ~ /^[0-9]+$/ && $4 ~ /^[0-9]+$/ { f = i
 ///   made (`is_cargo_target`); the record holds the physical path
 ///   of the work tree, as `root` does. The tag keeps a source folder that
 ///   an older version recorded after a failed call from being deleted.
+///   Without a record, because no call of the workspace got to its report,
+///   it is `src/target` under the same rules. A link at `src/target` is
+///   refused before its path is resolved, because `is_cargo_target` then
+///   sees only the folder behind it. A record that is a link names nothing:
+///   no call writes one.
 /// - `hk_alive <key>`: the workspace exists, and this run has not deleted
 ///   it, or would not in a dry run (`hk_gone`).
 /// - `hk_floor <current key>`: the floor of D-048. `hk_run` is `check` for
@@ -241,7 +254,14 @@ hk_workspaces() {
   done | sort -n
 }
 hk_target() {
-  hk_t=$(cat -- "$1/target" 2>/dev/null) && hk_t=$(CDPATH= cd -- "$hk_t" 2>/dev/null && pwd -P) || return 1
+  [ ! -L "$1/target" ] || return 1
+  if [ -s "$1/target" ]; then
+    hk_t=$(cat -- "$1/target" 2>/dev/null) || return 1
+  else
+    hk_t=$1/src/target
+    [ ! -L "$hk_t" ] || return 1
+  fi
+  hk_t=$(CDPATH= cd -- "$hk_t" 2>/dev/null && pwd -P) || return 1
   case $hk_t in "$1"/src/?*) ;; *) return 1 ;; esac
   is_cargo_target "$hk_t" || return 1
   printf '%s\n' "$hk_t"
