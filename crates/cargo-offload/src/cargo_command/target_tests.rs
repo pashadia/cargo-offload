@@ -534,6 +534,50 @@ fn a_target_folder_outside_the_worktree_stays_remote() {
     }
 }
 
+/// A report without a profile folder does not replace the folder record.
+/// `--target-dir crates` of a call that fails before Cargo builds names the
+/// source folder `crates`, which holds no profile folder on the host: a
+/// record of it would leave `crates/` out of the next snapshot (D-040).
+#[test]
+fn a_report_without_a_profile_folder_keeps_the_folder_record() {
+    let fixture = Fixture::new();
+    fixture.sync().expect("sync");
+    for rsync in ["yes", "no"] {
+        println!("step: rsync {rsync}");
+        let report = TargetReport::parse(
+            format!("rsync {rsync}\ntarget crates\ncall {THIS_CALL} 1999.5\nend\n").as_bytes(),
+        )
+        .expect("report");
+        let _ = sync_target(
+            &report,
+            &fixture.local,
+            CallTime::from_nanos(THIS_CALL),
+            |_| panic!("nothing to transfer"),
+            |event| panic!("nothing syncs: {event:?}"),
+        );
+        assert_eq!(
+            fixture.local.known_folders().expect("record"),
+            [PathBuf::from("target")]
+        );
+    }
+}
+
+/// A record of a folder without Cargo's tag, as an older client wrote for
+/// a source folder, counts as none, so the snapshot keeps that folder.
+#[test]
+fn a_recorded_folder_without_the_cache_tag_counts_as_none() {
+    let fixture = Fixture::new();
+    let worktree = fixture.dir.parent().expect("the worktree");
+    write(&worktree.join("crates/app/src/lib.rs"), "", at(1_000));
+    fixture.local.record_folder("crates").expect("record");
+    assert!(fixture.local.known_folders().expect("record").is_empty());
+    tag(&worktree.join("crates")).expect("tag");
+    assert_eq!(
+        fixture.local.known_folders().expect("record"),
+        [PathBuf::from("crates")]
+    );
+}
+
 /// `doc/` syncs only when a call since the last finished sync wrote a doc
 /// unit (D-040): without one, the local pages stay as they are.
 #[test]
