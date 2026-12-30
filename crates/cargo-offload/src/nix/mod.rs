@@ -17,7 +17,9 @@ use std::{
     str,
 };
 
-use offload_core::{SshCall, SshOptions, StoreDerivation, WorktreeKey};
+use offload_core::{
+    SshCall, SshOptions, StoreDerivation, WorktreeKey, limits::RECIPE_COPY_TIMEOUT,
+};
 
 use crate::{
     cli::Host,
@@ -172,6 +174,52 @@ impl Flake {
     }
 }
 
+/// The `remote-program` of the `ssh-ng://` store: what `nix copy` runs on the
+/// host in place of `nix-daemon`, with `--stdio` after it.
+///
+/// - `cat` stands between the SSH session and `nix-daemon`. While another
+///   copy holds the lock of a store path, `nix-daemon --stdio` waits inside
+///   `splice(2)` and keeps the kernel lock of its input pipe. The next write
+///   of `sshd` to that pipe can then block, although the pipe is
+///   non-blocking, and with it every session of the shared connection. When
+///   one of them is the copy that holds the lock, none of them ever goes on.
+///   `cat` waits without a lock on the pipe of `sshd`.
+/// - `timeout` ends a copy whose connection died without a word: `sshd`
+///   does not notice that, and `nix-daemon` would keep the lock. A host
+///   without `timeout`, such as macOS, has no such bound.
+/// - `cat` runs in the background, so the shell waits for `nix-daemon` only.
+///   When `nix-daemon` ends first, `cat` still waits for input that the
+///   client never sends, and waiting for both would hang a failed copy. The
+///   session ends with the status of `nix-daemon`, and `cat` with the
+///   session.
+///
+/// Nix splits the value at white space and joins the words again for the
+/// login shell of the host, so it holds only single spaces, and like the
+/// bootstrap of the call script no backslash and one pair of single quotes.
+fn remote_program() -> String {
+    format!(
+        "sh -c 'exec 3<&0; \
+         if command -v timeout >/dev/null 2>&1; \
+         then set -- timeout {} nix-daemon \"$@\"; \
+         else set -- nix-daemon \"$@\"; fi; \
+         (cat <&3 3<&- 2>/dev/null &) | \"$@\" 3<&-' sh",
+        RECIPE_COPY_TIMEOUT.as_secs()
+    )
+}
+
+/// `text` as a value in the query of a store URL.
+fn percent_encoded(text: &str) -> String {
+    let mut encoded = String::new();
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || byte == b'-' {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
+}
+
 /// The `nix` program of the local machine.
 #[derive(Clone, Debug)]
 pub struct NixCli {
@@ -220,7 +268,9 @@ impl NixCli {
     /// host with `nix copy --derivation`, over the shared SSH connection
     /// (`docs/environment.md`, section "Realisation on the remote host").
     ///
-    /// The progress of Nix goes to the local standard error.
+    /// The progress of Nix goes to the local standard error. Copies of the
+    /// same paths can run at once, also over one connection; see
+    /// [`remote_program`].
     pub fn copy_derivation(
         &self,
         ssh: &SshOptions,
@@ -233,7 +283,11 @@ impl NixCli {
             .arg("copy")
             .arg("--derivation")
             .arg("--to")
-            .arg(host.nix_store_url())
+            .arg(format!(
+                "{}?remote-program={}",
+                host.nix_store_url(),
+                percent_encoded(&remote_program())
+            ))
             .arg(drv.as_str())
             // Nix puts the host first and these words after it, so the
             // value holds no `--`, which would turn the words after it

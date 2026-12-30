@@ -29,6 +29,12 @@ pub const SERVER_ALIVE_INTERVAL: Duration = Duration::from_secs(15);
 /// (`ServerAliveCountMax`, D-028).
 pub const SERVER_ALIVE_COUNT_MAX: u32 = 4;
 
+/// The remote side of one dev shell recipe copy stops after this time, so a
+/// connection that died without a word cannot keep the lock of a store path
+/// (D-071).
+/// The paths that arrived stay, and the next copy sends only the rest.
+pub const RECIPE_COPY_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
 /// The client writes one heartbeat line this often after `ready` (D-027).
 pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 

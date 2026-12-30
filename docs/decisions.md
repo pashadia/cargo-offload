@@ -630,3 +630,10 @@ This file records the decisions of the user, with the reason and the history of 
 - Consequences/constraints: After a `build`, local Cargo builds again what it needs: the units did not come, and the local fingerprints stay as they were, so it never takes an older program for fresh. The program of `run` does not get the files that a build script wrote to `OUT_DIR`, although `OUT_DIR` names that folder, nor other files of the target that it reads at run time. `run` needs `env -0`, `sort -z`, `comm -z`, `xargs -0`, `od`, and `ldd` on the host. The call markers stay until a `--sync-target`.
 - Amends: D-007 (`run`), D-054 (the check reads the fetched program), D-060. Supersedes D-069.
 - Owning architecture section: [What syncs](target-sync.md#what-syncs)
+
+**D-071 - The copy of a dev shell recipe stops after 5 minutes on the host**
+- Status: Accepted
+- Decision: The remote side of `nix copy --derivation` runs under `timeout 300`.
+- Rationale: When a client vanishes without closing the connection, the remote `nix-daemon` keeps the lock of the store path, and every later copy of that path waits for it. The user agreed the value on 2026-12-30.
+- Consequences/constraints: A copy that needs longer fails, and Cargo runs locally (D-067). The paths that arrived stay, so the next copy sends only the rest. A host without `timeout`, such as macOS, has no limit.
+- Owning architecture section: [Realisation on the remote host](environment.md#realisation-on-the-remote-host)

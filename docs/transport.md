@@ -374,4 +374,5 @@ The dashboard shows the phase `rustup` while the client asks.
 | `ServerAliveInterval`, `ServerAliveCountMax` | 15 s, 4 | D-028 |
 | Heartbeat interval, watchdog timeout | 15 s, 60 s | D-027 |
 | `ControlPersist` | 60 minutes | D-013 |
+| Copy of a dev shell recipe, on the host | 5 minutes, no limit on a host without `timeout` | D-071 |
 | Download of `rustup-init` (plain mode) | connect timeout 30 s, stop after 60 s without progress, no total limit, no retry | D-049 |

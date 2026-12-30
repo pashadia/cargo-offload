@@ -91,6 +91,10 @@ NIX_SSHOPTS="-o ControlMaster=auto -o ControlPath=<path> -o ControlPersist=60m" 
 ```
 
 - `ssh-ng://` runs `nix-daemon --stdio` through the login shell of the remote user. fish as the login shell did not break it.
+- The store URL also carries `?remote-program=…`, so the host runs `cat | timeout 300 nix-daemon --stdio` in `sh`, which ends with the status of `nix-daemon`:
+  - `cat` keeps copies of the same path from stopping each other. A `nix-daemon --stdio` that waits for the lock of a store path can block inside `splice(2)`, and the kernel then blocks every write to its input pipe. Without `cat` that is the pipe of `sshd`, so all sessions of the shared connection stop, also the copy that holds the lock. After about 75 s the keepalive of `ssh` closed the connection, but the remote processes and the lock stayed. Seen on 2026-12-30 with four copies at once (Nix 2.35.6 on the client, 2.36.1 on the host, Linux 7.0).
+  - `timeout` ends a copy whose client vanished without closing the connection, so the lock of the path becomes free after 5 minutes at most (D-071). The next copy sends only the paths that are missing. A host without `timeout` has no such limit.
+- Copies of the same path at the same time wait for each other in Nix, also from different client machines.
 - Nix splits `NIX_SSHOPTS` at white space and ignores quotes. A `ControlPath` with a space fails with `keyword controlpath extra arguments at end of line`. The control path of the tool therefore contains no white space.
 - `nix develop <drv> --profile env` registers the profile link as a GC root. `nix-store --gc --print-roots` listed `env-1-link`.
 
