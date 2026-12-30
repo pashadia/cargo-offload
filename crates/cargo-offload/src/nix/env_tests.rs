@@ -1,7 +1,11 @@
 //! The client side of Nix mode, with a fake `nix` script in a temporary
 //! folder in place of Nix.
 
-use std::{os::unix::fs::PermissionsExt, path::Path};
+use std::{
+    io::Write,
+    os::unix::fs::{PermissionsExt, symlink},
+    path::Path,
+};
 
 use offload_core::{ClientId, ControlDir};
 use tempfile::TempDir;
@@ -317,10 +321,159 @@ fn copy_derivation_uses_the_shared_connection_without_the_host_separator() {
         -o ControlPersist=3600 -o ConnectTimeout=30 -o ServerAliveInterval=15 \
         -o ServerAliveCountMax=4 -o ForwardAgent=no";
     assert!(
-        log.starts_with(&format!(
-            "args=copy --derivation --to ssh-ng://hetzner {DRV}\n"
-        )),
+        log.starts_with("args=copy --derivation --to ssh-ng://hetzner?remote-program="),
         "{log}"
     );
+    assert!(log.contains(&format!(" {DRV}\n")), "{log}");
     assert!(log.ends_with(&format!("opts={expected_opts}\n")), "{log}");
+}
+
+/// The command line that `nix copy` gives the login shell of the host: the
+/// words of `remote-program` in the store URL, then `--stdio`.
+fn remote_copy_command() -> String {
+    let dir = TempDir::new().expect("temp dir");
+    let (nix, log) = fake_nix(dir.path(), "");
+    let ssh = SshOptions::new(ControlDir::new(Path::new("/run/user/1000/co")).expect("dir"));
+    let drv = StoreDerivation::parse(DRV).expect("valid");
+    nix.copy_derivation(&ssh, &host("hetzner"), &drv)
+        .expect("copy");
+    let log = fs::read_to_string(log).expect("log");
+    let url = log
+        .split_whitespace()
+        .find(|word| word.starts_with("ssh-ng://"))
+        .expect("the store URL");
+    // The program that Nix runs without the setting.
+    let encoded = url
+        .split_once("?remote-program=")
+        .map_or("nix-daemon", |(_, value)| value);
+    let mut bytes = Vec::new();
+    let mut rest = encoded.bytes();
+    while let Some(byte) = rest.next() {
+        bytes.push(if byte == b'%' {
+            let digits = [rest.next(), rest.next()].map(|digit| digit.expect("two digits"));
+            let digits = str::from_utf8(&digits).expect("ASCII").to_owned();
+            u8::from_str_radix(&digits, 16).expect("hexadecimal")
+        } else {
+            byte
+        });
+    }
+    let program = String::from_utf8(bytes).expect("UTF-8");
+    let words: Vec<_> = program.split_whitespace().collect();
+    format!("{} --stdio", words.join(" "))
+}
+
+/// Runs the remote side of a copy with `input` on a pipe, as `sshd` gives it
+/// to the session, and only the programs `tools` and a fake `nix-daemon` on
+/// `PATH`. The fake writes its arguments and the inode of its input to a
+/// log, then returns its input. Gives the inode of the pipe, the log, and
+/// the output.
+fn run_remote_copy(tools: &[(&str, &str)], input: &[u8]) -> (u64, String, Vec<u8>) {
+    let dir = TempDir::new().expect("temp dir");
+    let bin = dir.path().join("bin");
+    fs::create_dir(&bin).expect("bin");
+    let path = env::var_os("PATH").expect("PATH");
+    for name in ["sh", "cat", "stat"] {
+        let program = env::split_paths(&path)
+            .map(|dir| dir.join(name))
+            .find(|program| program.is_file())
+            .expect("a tool of the dev shell");
+        symlink(program, bin.join(name)).expect("link");
+    }
+    let log = dir.path().join("log");
+    script(
+        &bin,
+        "nix-daemon",
+        &format!(
+            "echo \"$* $(stat -L -c %i /proc/self/fd/0)\" >>'{}'\nexec cat\n",
+            log.display()
+        ),
+    );
+    for (name, body) in tools {
+        script(&bin, name, body);
+    }
+
+    let mut child = Command::new(bin.join("sh"))
+        .arg("-c")
+        .arg(remote_copy_command())
+        .env("PATH", &bin)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("sh");
+    let mut channel = child.stdin.take().expect("piped");
+    let inode = rustix::fs::fstat(&channel).expect("fstat").st_ino;
+    channel.write_all(input).expect("write");
+    // The end of the SSH session, also when the client was killed.
+    drop(channel);
+    let output = child.wait_with_output().expect("wait");
+    assert!(output.status.success(), "{output:?}");
+    let log = fs::read_to_string(log).expect("log");
+    (inode, log, output.stdout)
+}
+
+/// `nix-daemon --stdio` keeps the kernel lock of its input pipe while it
+/// waits for another copy. On the pipe of `sshd`, that stops all sessions of
+/// the shared connection.
+#[test]
+fn the_remote_nix_daemon_never_reads_the_pipe_of_the_ssh_session() {
+    let input: Vec<u8> = (0..=u8::MAX).cycle().take(300_000).collect();
+
+    let (channel, log, output) = run_remote_copy(&[], &input);
+
+    let (arguments, stdin) = log.trim().rsplit_once(' ').expect("two fields");
+    assert_eq!(arguments, "--stdio");
+    assert_ne!(stdin, channel.to_string(), "it reads the pipe of sshd");
+    assert!(output == input, "every byte arrives");
+}
+
+#[test]
+fn the_remote_side_of_a_copy_has_a_time_limit_where_the_host_has_timeout() {
+    let timeout = "limit=$1\nshift\nexec \"$@\" \"$limit\"\n";
+
+    let (_, log, _) = run_remote_copy(&[("timeout", timeout)], b"");
+
+    assert!(log.starts_with("--stdio 300 "), "{log}");
+}
+
+/// The client learns of the end only when the remote command ends, and it
+/// sends nothing more while it waits for an answer.
+#[test]
+fn a_failed_remote_nix_daemon_ends_the_copy_with_its_status_and_message() {
+    let dir = TempDir::new().expect("temp dir");
+    script(
+        dir.path(),
+        "nix-daemon",
+        "head -c 5 >/dev/null\necho 'no store here' >&2\nexit 7\n",
+    );
+    let mut path = dir.path().as_os_str().to_owned();
+    path.push(":");
+    path.push(env::var_os("PATH").expect("PATH"));
+
+    let mut child = Command::new("sh")
+        .arg("-c")
+        .arg(remote_copy_command())
+        .env("PATH", path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("sh");
+    // The session stays open, as with a client that waits for an answer.
+    let mut channel = child.stdin.take().expect("piped");
+    channel.write_all(b"hello").expect("write");
+    let output = child.wait_with_output().expect("wait");
+
+    assert_eq!(output.status.code(), Some(7), "{output:?}");
+    assert_eq!(output.stderr, b"no store here\n");
+    drop(channel);
+}
+
+/// The login shell can be fish; see `BOOTSTRAP_COMMAND`.
+#[test]
+fn the_remote_copy_command_reads_the_same_in_every_login_shell() {
+    let command = remote_copy_command();
+
+    assert!(command.starts_with("sh -c '"), "{command}");
+    assert_eq!(command.matches('\'').count(), 2, "{command}");
+    assert!(!command.contains('\\'), "{command}");
 }
