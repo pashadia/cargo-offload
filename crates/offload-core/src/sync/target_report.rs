@@ -305,7 +305,8 @@ fn push_words(text: &mut String, words: &[&str]) {
 /// both of its outputs on descriptor 4, and exits with the exit code of the
 /// command. The exit code comes back through a pipe on descriptor 5, not
 /// through a file, so a command that fills the disk of the workspace keeps
-/// its code. Only the wrapper holds descriptor 4. `tee` streams Cargo's
+/// its code. A command whose subshell was killed before it wrote the code,
+/// for example by the OOM killer, exits with 1. Only the wrapper holds descriptor 4. `tee` streams Cargo's
 /// standard error unchanged and captures it for an exact comparison with
 /// the metadata output; descriptor 3 keeps Cargo's standard output out of
 /// that pipeline. `cargo metadata` runs without colors, so its error reaches
@@ -317,6 +318,7 @@ fn metadata_wrapper(args: &[String]) -> String {
 ws=${ws%/*}
 {
 rc=$({ { "$@" 4>&- 5>&- 2>&1 1>&3; printf '%s\n' "$?" >&5; } | tee "$ws/cargo-stderr" 4>&- 5>&- >&2; } 5>&1)
+rc=${rc:-1}
 CARGO_TERM_COLOR=never cargo metadata --no-deps --format-version 1"#,
     );
     for arg in args {

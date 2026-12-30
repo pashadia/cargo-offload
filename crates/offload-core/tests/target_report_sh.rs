@@ -852,3 +852,25 @@ fn only_a_folder_that_cargo_made_is_recorded() {
         assert!(crates.join("app/src/main.rs").exists());
     }
 }
+
+/// When the subshell around the command dies before it passes on the exit
+/// code, as under the OOM killer, the call fails with 1, not with the
+/// shell's error about an empty number.
+#[test]
+fn a_killed_wrapper_subshell_fails_with_one() {
+    let temp = TempDir::new().expect("temp dir");
+    let root = fs::canonicalize(temp.path()).expect("canonical");
+    let target = root.join("target");
+    let killer = ScriptCommand::new(word("sh"))
+        .arg(word("-c"))
+        .arg(word("kill -9 \"$PPID\""));
+
+    run_code(
+        &root,
+        killer,
+        TargetArgs::default(),
+        &Metadata::Target(&target),
+        RemoteRsync::Present,
+        1,
+    );
+}
