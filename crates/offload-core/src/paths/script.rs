@@ -23,8 +23,15 @@ const HOST_PATH_EXIT: u8 = 80;
 /// fails; chosen as [`HOST_PATH_EXIT`].
 const MAP_USER_EXIT: u8 = 81;
 
+/// Runs the namespace [`SETUP`] in a namespace that maps root; the mode
+/// follows. The namespace is a slave of the host, so it lets go of a mount
+/// that is unmounted on the host below a mount that the setup binds; a mount
+/// that the setup binds itself stays until the call ends (D-072).
+const SETUP_CALL: &str = "unshare --map-root-user --mount --propagation=slave \
+     sh -c \"$paths_setup\" sh \"$ws\" \"$paths_uid\" \"$paths_gid\"";
+
 /// The namespace setup, run as `sh -c <setup> sh <ws> <uid> <gid> <mode>
-/// [command...]` inside `unshare --map-root-user --mount`.
+/// [command...]` by [`SETUP_CALL`].
 ///
 /// The setup text starts with the mirrored paths: `np` pairs of a local
 /// path `l<i>` and the remote folder `r<i>` that the namespace shows
@@ -126,6 +133,25 @@ while [ "$k" -le "$np" ]; do
   k=$((k + 1))
 done
 mounts=$(cat /proc/self/mountinfo)
+# A slave keeps an unbindable mount unbindable: a recursive bind fails on it
+# or leaves it out. It becomes private, as every mount did before D-072. A
+# mount hidden by a later one at its place or above it has no path, and only
+# a bind that needs it fails; any other failure ends the setup.
+n=0
+printf '%s\n' "$mounts" | while read -r _ _ _ _ mnt rest; do
+  n=$((n + 1))
+  case " ${rest%% - *} " in *" unbindable "*) ;; *) continue ;; esac
+  path=$(printf '%b' "$mnt")
+  mount --make-private "$path" 2>/dev/null && continue
+  if printf '%s\n' "$mounts" | { i=0; while read -r _ _ _ _ m _; do
+    i=$((i + 1))
+    [ "$i" -le "$n" ] || case $mnt/ in "${m%/}"/*) exit 1 ;; esac
+  done; }; then
+    mount --make-private "$path"
+  else
+    echo "cargo-offload: $path is hidden by another mount and stays unbindable" >&2
+  fi
+done
 mount -t tmpfs -o mode=0755 cargo-offload "$root"
 k=1
 while [ "$k" -le "$np" ]; do
@@ -204,7 +230,10 @@ cd -- "$root"
 pivot_root . .
 umount -l .
 umount -l .cargo-offload-upper
-# The command gets a mount namespace of its own user namespace. A
+# The command gets a mount namespace of its own user namespace, with shared
+# mounts: a namespace that a test makes from it as a slave then lets go of a
+# FUSE mount that is unmounted here. Private ones would keep it, and the
+# unmount would wait until that namespace ends. A
 # fusermount3 with a capability of its own can mount there, and the command
 # gets no capability. Otherwise it gets CAP_SYS_ADMIN there and no other,
 # so FUSE mounts work, but its own mount and umount calls succeed too.
@@ -216,12 +245,12 @@ if [ -n "$fusermount" ]; then
   esac
 fi
 if [ "$mode" = probe ]; then
-  unshare --user --map-user="$uid" --map-group="$gid" --mount --keep-caps \
+  unshare --user --map-user="$uid" --map-group="$gid" --mount --propagation=shared --keep-caps \
     setpriv $mounting -- true || exit MAP_USER_EXIT
   exit 0
 fi
 cd -- "$dir"
-exec unshare --user --map-user="$uid" --map-group="$gid" --mount --keep-caps \
+exec unshare --user --map-user="$uid" --map-group="$gid" --mount --propagation=shared --keep-caps \
   setpriv $mounting -- "$@"
 "#;
 
@@ -452,11 +481,10 @@ impl SamePaths {
                      </dev/null 2>/dev/null; then\n  ",
                 );
                 push_assign(text, "paths_reason", NamespaceRefusal::UserNamespace.word());
-                text.push_str(
-                    "else\n  paths_rc=0\n  unshare --map-root-user --mount sh -c \"$paths_setup\" \
-                     sh \"$ws\" \"$paths_uid\" \"$paths_gid\" probe </dev/null 2>/dev/null \
+                text.push_str(&format!(
+                    "else\n  paths_rc=0\n  {SETUP_CALL} probe </dev/null 2>/dev/null \
                      || paths_rc=$?\n  case $paths_rc in\n  0) ",
-                );
+                ));
                 push_assign(text, "paths_method", PathMethod::NAMESPACE);
                 for (code, refusal) in [
                     (HOST_PATH_EXIT.to_string(), NamespaceRefusal::HostPath),
@@ -527,11 +555,7 @@ fi
         };
         text.push_str("case $paths_method in\n");
         if let Attempt::Namespace { .. } = self.attempt {
-            text.push_str(&format!(
-                "{}) unshare --map-root-user --mount sh -c \"$paths_setup\" \
-                 sh \"$ws\" \"$paths_uid\" \"$paths_gid\" run ",
-                PathMethod::NAMESPACE
-            ));
+            text.push_str(&format!("{}) {SETUP_CALL} run ", PathMethod::NAMESPACE));
             push_command(text, Some(&self.cargo_home_env));
         }
         text.push_str(PathMethod::DIRECT);

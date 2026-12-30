@@ -27,6 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Start several commands at the same moment in one worktree: each waits for its turn to read the files. All but one could fail with `index.lock: File exists`.
 - Start several commands at once when the host does not have the dev shell yet: their copies of its recipe could stop each other for good, and later copies of that dev shell too.
 - Close the extra SSH connections when several commands connect to the host at the same moment. All but one stayed open without a use until the network or the host went away.
+- Let go of a FUSE mount in the same-paths namespace once it is unmounted in a test beside a namespace that another test made, or on the host below a folder that the namespace binds, such as `/tmp`: its unmount waited until that namespace or the call ended.
 - Share remote git objects and Nix dev shells across worktrees. Reuse identical target files from local sibling worktrees.
 - Sync initialized submodules, other nested repositories, and path dependencies outside the worktree, including path patches.
 - Show running and finished calls, phase steppers, transfer progress, and live Cargo output with `cargo offload tui`.

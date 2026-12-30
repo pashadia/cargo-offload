@@ -142,7 +142,7 @@ fn selection_tries_the_namespace_then_the_direct_path() {
         "if ! command -v unshare >/dev/null 2>&1; then\n  paths_reason=no-unshare\n",
         "elif ! unshare --map-root-user --mount --propagation=unchanged true </dev/null \
          2>/dev/null; then\n  paths_reason=userns\n",
-        "  unshare --map-root-user --mount sh -c \"$paths_setup\" sh \"$ws\" \"$paths_uid\" \
+        "  unshare --map-root-user --mount --propagation=slave sh -c \"$paths_setup\" sh \"$ws\" \"$paths_uid\" \
          \"$paths_gid\" probe </dev/null 2>/dev/null || paths_rc=$?\n",
         "  0) paths_method=namespace\n  ;;\n  80) paths_reason=host-path\n  ;;\n  \
          81) paths_reason=map-user\n  ;;\n  *) paths_reason=mount\n  ;;\n  esac\n",
@@ -155,7 +155,7 @@ fn selection_tries_the_namespace_then_the_direct_path() {
         "cd -- 'ws/src'\n",
         "  printf '%s\\n' 'cargo-offload ready namespace'\nelse\n  \
          printf '%s %s %s\\n' 'cargo-offload ready' \"$paths_method\" \"$paths_reason\"\n",
-        "namespace) unshare --map-root-user --mount sh -c \"$paths_setup\" sh \"$ws\" \
+        "namespace) unshare --map-root-user --mount --propagation=slave sh -c \"$paths_setup\" sh \"$ws\" \
          \"$paths_uid\" \"$paths_gid\" run 'nix' 'env' 'MBX_SHARE_OUT_DIR=0' \
          'MBX_TARGET_VIEWS=0' 'CARGO_TERM_COLOR=always' 'CARGO_TERM_PROGRESS_WHEN=always' \
          'CARGO_TERM_PROGRESS_WIDTH=100' 'CARGO_HOME=/home/me/.cargo' 'cargo' </dev/null 9>&- & ;;\n",
