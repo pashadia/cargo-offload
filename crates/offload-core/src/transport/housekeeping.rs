@@ -140,7 +140,7 @@ impl Housekeeping {
     ///
     /// The check reads the free space of the disk of the state folder with
     /// `df -P -k`. Below the floor (10 % of the capacity, at least 5 GiB,
-    /// at most 50 GiB), it deletes the target folder of the last report of
+    /// at most 50 GiB), it deletes the recorded target folder (`target`) of
     /// the other workspaces, the least recently used first by `last-use`,
     /// and measures again after each one, until the floor holds. It skips
     /// the workspace of the call and each workspace whose lock it cannot
@@ -223,7 +223,7 @@ const MEASURE_AWK: &str = "NR == 2 && $2 ~ /^[0-9]+$/ && $4 ~ /^[0-9]+$/ { f = i
 /// - `hk_size <folder>`: its size in KiB, 0 when it is gone.
 /// - `hk_workspaces`: `<time> <key>` for each workspace, the least recently
 ///   used first: the file time of its `last-use`, else of its folder.
-/// - `hk_target <workspace>`: the target folder that its last report named,
+/// - `hk_target <workspace>`: the target folder that its last call recorded,
 ///   when it lies inside its work tree and is a target folder that Cargo
 ///   made (`is_cargo_target`); the record holds the physical path
 ///   of the work tree, as `root` does. The tag keeps a source folder that

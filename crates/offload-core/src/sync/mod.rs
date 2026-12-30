@@ -29,8 +29,8 @@ pub use target_args::{
     subcommand_at,
 };
 pub use target_report::{
-    CargoTarget, MARKER_NONCE_LEN, RemoteRsync, ReportMarker, TargetReport, TargetReportError,
-    TargetReportStep,
+    CargoTarget, MARKER_NONCE_LEN, RemoteRsync, ReportMarker, TargetRecordStep, TargetReport,
+    TargetReportError, TargetReportStep,
 };
 pub(crate) use target_units::{
     CACHE_TAG, DOC_FOLDER, SYNCED_FOLDERS, SYNCED_HIDDEN_FILE, push_awk, push_cargo_target_function,
