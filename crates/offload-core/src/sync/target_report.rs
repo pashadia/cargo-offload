@@ -221,7 +221,9 @@ impl TargetReportStep {
     /// Before the listing, the units of this call get its T on the remote
     /// host as well, so the next remote Cargo sees an edit made during this
     /// build as newer than its unit (D-043). The script then adds this call
-    /// to `$ws/settled` and records the target folder in `$ws/target`.
+    /// to `$ws/settled` and records the target folder in `$ws/target`, by a
+    /// rename, so a full disk leaves the earlier record and never an empty
+    /// one.
     ///
     /// Cargo names its folder as it sees it: in the namespace below the
     /// local worktree `namespace_worktree`, else below the remote work
@@ -270,7 +272,8 @@ impl TargetReportStep {
             text,
             &[
                 "if [ -n \"$t\" ]; then\n  \
-                 printf '%s\\n' \"$t\" >\"$ws/target\"\n  \
+                 if printf '%s\\n' \"$t\" >\"$ws/target.new\"; then mv -f -- \"$ws/target.new\" \"$ws/target\"; \
+                 else rm -f -- \"$ws/target.new\"; fi\n  \
                  if settle_units ",
                 &call,
                 " \"$t\"; then printf '%s\\n' ",
