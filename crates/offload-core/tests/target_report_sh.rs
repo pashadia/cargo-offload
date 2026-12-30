@@ -654,3 +654,86 @@ fn the_target_dir_argument_names_the_folder() {
     assert_eq!(report.target(), &CargoTarget::Outside(dir.to_owned()));
     assert!(!other.join("bin-rsync/cargo.args").exists(), "no metadata");
 }
+
+/// Starts the script of standard input on a work space folder `$1` that is
+/// a small file system of its own, and copies the record of the target
+/// folder to `$2`, because the file system ends with the namespace.
+const ON_A_SMALL_DISK: &str = r#"mount -t tmpfs -o size=256k tmpfs "$1" || exit 99
+if [ -n "$4" ]; then printf '%s\n' "$4" >"$1/target"; fi
+sh -c "$3"
+rc=$?
+if [ -e "$1/target" ]; then cat "$1/target" >"$2"; fi
+if [ -e "$1/target.new" ]; then echo leftover >>"$2"; fi
+exit "$rc""#;
+
+/// Runs a call whose command fills the disk of the workspace, and returns
+/// the record of the target folder after it, `None` without a record.
+/// `earlier` is the record of an earlier call. `None` for the whole result
+/// when this host gives a user no mount namespace.
+fn record_after_a_full_disk(earlier: &str) -> Option<Option<String>> {
+    let temp = TempDir::new().expect("temp dir");
+    let root = fs::canonicalize(temp.path()).expect("canonical");
+    let (tree, ws) = (root.join("tree"), root.join("ws"));
+    fs::create_dir_all(tree.join("out")).expect("target");
+    fs::create_dir(&ws).expect("workspace");
+    let fill = ScriptCommand::new(word("sh"))
+        .arg(word("-c"))
+        .arg(word("cat /dev/zero >\"$1/fill\" 2>/dev/null || :"))
+        .arg(word("sh"))
+        .arg(path_word(&ws));
+    let script = RemoteScript::builder(path_word(&ws), path_word(&tree), fill)
+        .target_report(TargetReportStep::new(
+            ReportMarker::new([0x5a; 16]),
+            path_word(&tree),
+            CallTime::from_nanos(THIS_CALL),
+            None,
+            TargetArgs::parse("", ["build", "--target-dir", "out"]).expect("args"),
+            ManifestScope::None,
+        ))
+        .build();
+    let record = root.join("record");
+    let mut child = Command::new("unshare")
+        .args(["-rm", "sh", "-c", ON_A_SMALL_DISK, "sh"])
+        .args([&ws, &record])
+        .args([BOOTSTRAP_COMMAND, earlier])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .ok()?;
+    let group = ProcessGroup::new(&child);
+    let mut stdin = child.stdin.take().expect("piped");
+    let sent = stdin.write_all(&script.stdin_prefix());
+    let output = child.wait_with_output().expect("wait");
+    group.disarm();
+    drop(stdin);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if output.status.code() == Some(99) || stderr.contains("unshare: ") {
+        return None;
+    }
+    sent.expect("write script");
+    assert!(
+        stderr.contains("rror") || stderr.contains("No space left"),
+        "the disk was full while the script wrote: {output:?}"
+    );
+    Some(fs::read_to_string(record).ok())
+}
+
+/// A disk that is full while the script records the target folder leaves
+/// the record of the earlier call, or none: never an empty one, which names
+/// no folder and hides the target from the housekeeping.
+#[test]
+fn a_full_disk_leaves_no_empty_record_of_the_target_folder() {
+    let Some(first) = record_after_a_full_disk("") else {
+        eprintln!("skipped: no mount namespace for a user on this host");
+        return;
+    };
+    assert_eq!(first, None, "the first call");
+    let later = record_after_a_full_disk("/earlier/target").expect("a namespace");
+    let later = later.expect("a record");
+    assert!(
+        later == "/earlier/target\n" || later.ends_with("/tree/out\n"),
+        "the later call left {later:?}"
+    );
+}
