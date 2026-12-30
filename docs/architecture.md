@@ -217,7 +217,7 @@ The client keeps its state in `$XDG_STATE_HOME/cargo-offload/`, else `~/.local/s
 
 ## Stored format versions
 
-Every format that outlives one binary carries a version and is replaced, never migrated, when another version appears (D-055). All of these records are caches or identities of caches; replacement loses no user data. Lock files contain no data. Cargo, git, Nix, and rustup own the formats of their own stores; the paths below version the tool's use of those stores.
+Every format that outlives one binary carries a version and is replaced, never migrated, when another version appears (D-055). All of these records are caches or identities of caches; replacement loses no user data. Lock files contain no data, except the process ID in the lock of the snapshot indexes, which only messages use. Cargo, git, Nix, and rustup own the formats of their own stores; the paths below version the tool's use of those stores.
 
 | Format | Location | Version carrier | Behavior on another version |
 |---|---|---|---|

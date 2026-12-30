@@ -4,6 +4,7 @@
 //! (`docs/sync.md`). `offload_core::SourceSync` generates the remote steps.
 
 pub mod confirmed;
+pub mod lock;
 pub mod outside;
 pub mod snapshot;
 mod source;
