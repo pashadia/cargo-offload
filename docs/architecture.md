@@ -157,6 +157,7 @@ All remote state lives under `~/.cache/cargo-offload/`. Shared parts serve all w
     hashes                  content hash cache of the target sync: inode, size, and file time of each file of the target, with its SHA-256 (D-019)
     env -> ../../envs/v1/<derivation hash>/profile
     lock                    serializes calls on this worktree
+    holder                  process ID, start, and Cargo subcommand of the last call that took the lock
     root/                   empty mount point of the namespace root (D-026)
     last-use                time of the last call
   envs/v1/<derivation hash>/

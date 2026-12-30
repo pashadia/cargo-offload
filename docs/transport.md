@@ -40,7 +40,7 @@ Each remote call runs one generated POSIX `sh` script (D-005).
 The script runs these steps in this order:
 
 1. Exit trap: set the single `EXIT` trap for the cleanups of the steps, and the traps of `SIGHUP`, `SIGINT`, and `SIGTERM`.
-2. Lock: open the lock file on descriptor 9 and lock it. A call with a source sync then takes the repository lock shared on descriptor 6 (see [Shared and exclusive locks](#shared-and-exclusive-locks)).
+2. Lock: open the lock file on descriptor 9 and lock it, with a line on standard error when it is not free (see [Waiting for a lock](#waiting-for-a-lock)). A call with a source sync then takes the repository lock shared on descriptor 6 (see [Shared and exclusive locks](#shared-and-exclusive-locks)).
 3. Guards: check the assumptions of the client. A guard can print a repair status line from [Status line](#status-line) and end the script with exit code 0. The client then reads that line as the first line. Several guards run in the order that the client added them. In Nix mode, a guard starts the build of a missing dev shell as a background job, so the build runs during the pack read (D-034). See [Realisation on the remote host](environment.md#realisation-on-the-remote-host). In plain mode, a guard finds rustup or answers `missing rustup`. See [Plain mode](environment.md#plain-mode).
 4. Pack read: read the pack from standard input, when the call has one. Its standard output goes to `/dev/null`.
 5. After-pack steps: first the source apply, which writes the snapshot into the work tree; the script releases the repository lock after it. Then the other steps. Their standard output goes to `/dev/null`, so the status line stays the first line. Their standard error goes to the client. In Nix mode, an after-pack step waits for the dev shell build job. When the build failed, the step ends the script with the exit code of the build, before `ready`.
@@ -136,6 +136,25 @@ macOS was not tested. No macOS remote host was available. The macOS rows rest on
 - macOS includes perl for compatibility, but Apple marks the scripting runtimes as deprecated: <https://developer.apple.com/documentation/macos-release-notes/macos-catalina-10_15-release-notes>.
 
 When none of the three tools exists, the script stops with an error that names the missing tools.
+
+### Waiting for a lock
+
+A call can wait long for a lock, for example for a test run of the same worktree. Right before each lock step that waits, the script tries the lock without a wait. When another process holds it, the script prints one line on standard error and then waits as before:
+
+| Lock | Line after `cargo-offload: waiting for ` |
+| --- | --- |
+| Workspace | `a running command of this worktree on the remote host: cargo test, started 42s ago` |
+| Repository, in a call | `cargo offload gc, which prunes this repository on the remote host` |
+| Repository, in `cargo offload gc` | `running commands that sync this repository` |
+| Dev shell | `a call that builds this dev shell on the remote host` |
+| Rustup | `a call that installs rustup on the remote host` |
+| Free-space floor, in `cargo offload gc` | `a running free space check` |
+
+- The try uses the tools of the lock steps: `flock -n`, `lockf -s -t 0`, or perl with `LOCK_NB`. A lock that is free is taken by the try, and the lock step after it keeps it. When a script without a dev shell job realises the shell, the try has a descriptor of its own, so there the lock is free again in between.
+- A call writes `ws/<worktree key>/holder` when it has the workspace lock: the process ID of its script, its start in seconds of the host clock, and its Cargo subcommand. A waiting call reads the file, and names the command only while that process runs. Without it, for example when the holder is `cargo offload gc` or took the lock a moment ago, the line ends after `on the remote host`. The file decides nothing: only the lock says who runs.
+- The file holds no other argument and no environment, because these can hold secrets. A subcommand with anything but ASCII letters, digits, `-`, and `_` is left out.
+- The line comes once for each wait, for the command that holds the lock at that moment. When several calls wait, the next holder is not announced.
+- The wait has no deadline of its own, as before.
 
 ### Shared and exclusive locks
 

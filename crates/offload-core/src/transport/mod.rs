@@ -23,7 +23,9 @@ pub use remote_script::{
     BOOTSTRAP_COMMAND, CargoBuildEnv, CargoBuildEnvError, ProgressWidth, RemoteScript,
     ScriptBuilder, ScriptCleanup, ScriptCommand, ScriptStep,
 };
-pub(crate) use remote_script::{lock_exec_step, lock_holds_file, lock_step, push_command_line};
+pub(crate) use remote_script::{
+    LockKind, lock_exec_step, lock_holds_file, lock_step, push_command_line, wait_notice,
+};
 pub use shell_word::{QuoteError, ShellWord};
 pub use ssh_options::{
     ControlDir, ControlDirError, ControlDirProblem, RSYNC_SHELL, RSYNC_SHELL_HOST,
