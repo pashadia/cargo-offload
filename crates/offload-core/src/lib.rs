@@ -70,10 +70,11 @@ pub use sync::{
 };
 pub use transport::{
     AgentKeys, BOOTSTRAP_COMMAND, CargoBuildEnv, CargoBuildEnvError, ControlDir, ControlDirError,
-    ControlDirProblem, DiskSpace, DoctorProbe, HostFacts, HostLoader, PlainOutput, ProbeError,
-    ProgressWidth, QuoteError, RSYNC_SHELL, RSYNC_SHELL_HOST, RSYNC_SHELL_OPTIONS, RemoteScript,
-    RemoteTool, Repair, ScriptBuilder, ScriptCleanup, ScriptCommand, ScriptStep, ShellWord,
-    SshCall, SshOptions, Status, StatusError, ToolState, with_compiler_cache,
+    ControlDirProblem, DiskSpace, DoctorProbe, HostFacts, HostLoader, OPEN_MASTER_COMMAND,
+    PlainOutput, ProbeError, ProgressWidth, QuoteError, RSYNC_SHELL, RSYNC_SHELL_HOST,
+    RSYNC_SHELL_OPTIONS, RemoteScript, RemoteTool, Repair, ScriptBuilder, ScriptCleanup,
+    ScriptCommand, ScriptStep, ShellWord, SshCall, SshOptions, Status, StatusError, ToolState,
+    with_compiler_cache,
 };
 pub use transport::{GcRun, HostClock, Housekeeping};
 pub use workspace_key::{ClientId, KeyError, RepositoryKey, SourceKey, WorktreeKey};

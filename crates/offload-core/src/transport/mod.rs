@@ -28,7 +28,7 @@ pub(crate) use remote_script::{
 };
 pub use shell_word::{QuoteError, ShellWord};
 pub use ssh_options::{
-    ControlDir, ControlDirError, ControlDirProblem, RSYNC_SHELL, RSYNC_SHELL_HOST,
-    RSYNC_SHELL_OPTIONS, SshCall, SshOptions,
+    ControlDir, ControlDirError, ControlDirProblem, OPEN_MASTER_COMMAND, RSYNC_SHELL,
+    RSYNC_SHELL_HOST, RSYNC_SHELL_OPTIONS, SshCall, SshOptions,
 };
 pub use status::{Repair, Status, StatusError};

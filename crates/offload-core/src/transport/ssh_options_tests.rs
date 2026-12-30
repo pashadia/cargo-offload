@@ -41,7 +41,7 @@ fn no_call_forwards_the_agent_by_default() {
     let cases: [(SshCall, &[&str]); 4] = [
         (SshCall::Cargo, &["-T", "-o", "ForwardAgent=no"]),
         (SshCall::Transfer, &["-o", "ForwardAgent=no"]),
-        (SshCall::OpenMaster, &["-f", "-N", "-o", "ForwardAgent=no"]),
+        (SshCall::OpenMaster, &["-f", "-o", "ForwardAgent=no"]),
         (SshCall::CheckMaster, &["-O", "check"]),
     ];
     let path = "ControlPath=/run/user/1000/cargo-offload/%C";
@@ -57,7 +57,7 @@ fn an_opted_in_client_forwards_on_its_own_connection() {
     let cases: [(SshCall, &[&str]); 4] = [
         (SshCall::Cargo, &["-T", "-A"]),
         (SshCall::Transfer, &["-o", "ForwardAgent=no"]),
-        (SshCall::OpenMaster, &["-f", "-N", "-o", "ForwardAgent=yes"]),
+        (SshCall::OpenMaster, &["-f", "-o", "ForwardAgent=yes"]),
         (SshCall::CheckMaster, &["-O", "check"]),
     ];
     let path = "ControlPath=/run/user/1000/cargo-offload/a%C";
