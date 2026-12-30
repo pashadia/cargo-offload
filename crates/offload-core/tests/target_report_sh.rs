@@ -35,11 +35,11 @@ use tempfile::TempDir;
 
 mod support;
 use support::ProcessGroup;
+#[path = "support/cargo_target.rs"]
+mod cargo_target;
+use cargo_target::{CARGO_TAG, build_with_a_missing_manifest};
 
 const OLD: &str = "200001010000";
-
-/// The `CACHEDIR.TAG` that Cargo writes into a target folder it creates.
-const CARGO_TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n# cargo\n";
 
 /// The call times: an earlier call whose sync finished, an earlier call
 /// without a finished sync, and this call.
@@ -780,6 +780,17 @@ fn a_full_disk_keeps_the_exit_code_of_cargo() {
     assert_eq!(call.code, Some(101), "{}", call.stderr);
 }
 
+/// The `CACHEDIR.TAG` of the folder that a call names as its target.
+enum TagCase {
+    NoTag,
+    /// A regular file with this text.
+    Text(&'static str),
+    /// A link to a file with Cargo's tag.
+    LinkedTag,
+    /// The folder itself is a link to a folder with Cargo's tag.
+    LinkedFolder,
+}
+
 /// Only a folder that Cargo made, with its `CACHEDIR.TAG` and the
 /// signature, replaces the record of the target folder. A call that failed
 /// before Cargo wrote into the folder, such as one with `--target-dir`
@@ -789,11 +800,19 @@ fn a_full_disk_keeps_the_exit_code_of_cargo() {
 fn only_a_folder_that_cargo_made_is_recorded() {
     let earlier = "/earlier/target\n";
     for (name, tag, recorded) in [
-        ("no tag", None, false),
-        ("another signature", Some("Signature: 0000\n"), false),
-        ("a tag that is a link", Some(""), false),
-        ("a target folder that is a link", Some("link"), false),
-        ("the tag of Cargo", Some(CARGO_TAG), true),
+        ("no tag", TagCase::NoTag, false),
+        (
+            "another signature",
+            TagCase::Text("Signature: 0000\n"),
+            false,
+        ),
+        ("a tag that is a link", TagCase::LinkedTag, false),
+        (
+            "a target folder that is a link",
+            TagCase::LinkedFolder,
+            false,
+        ),
+        ("the tag of Cargo", TagCase::Text(CARGO_TAG), true),
     ] {
         println!("step: {name}");
         let temp = TempDir::new().expect("temp dir");
@@ -801,36 +820,23 @@ fn only_a_folder_that_cargo_made_is_recorded() {
         let crates = root.join("crates");
         stamped(&crates.join("app/src/main.rs"), OLD);
         match tag {
-            None => {}
-            Some("link") => {
+            TagCase::NoTag => {}
+            TagCase::Text(text) => fs::write(crates.join("CACHEDIR.TAG"), text).expect("tag"),
+            TagCase::LinkedTag => {
+                fs::write(root.join("tag"), CARGO_TAG).expect("tag");
+                symlink(root.join("tag"), crates.join("CACHEDIR.TAG")).expect("link");
+            }
+            TagCase::LinkedFolder => {
                 let real = root.join("real");
                 stamped(&real.join("app/src/main.rs"), OLD);
                 fs::write(real.join("CACHEDIR.TAG"), CARGO_TAG).expect("tag");
                 fs::remove_dir_all(&crates).expect("sources");
                 symlink(&real, &crates).expect("link");
             }
-            Some("") => {
-                fs::write(root.join("tag"), CARGO_TAG).expect("tag");
-                symlink(root.join("tag"), crates.join("CACHEDIR.TAG")).expect("link");
-            }
-            Some(text) => fs::write(crates.join("CACHEDIR.TAG"), text).expect("tag"),
         }
         fs::create_dir(root.join("ws")).expect("workspace");
         fs::write(root.join("ws/target"), earlier).expect("earlier record");
-        let fails = ScriptCommand::new(word("sh")).arg(word("-c")).arg(word(
-            "echo 'error: manifest path `missing.toml` does not exist' >&2; exit 101",
-        ));
-        let args = TargetArgs::parse(
-            "",
-            [
-                "build",
-                "--target-dir",
-                "crates",
-                "--manifest-path",
-                "missing.toml",
-            ],
-        )
-        .expect("args");
+        let (fails, args) = build_with_a_missing_manifest();
 
         let (_, report) = run_code(
             &root,

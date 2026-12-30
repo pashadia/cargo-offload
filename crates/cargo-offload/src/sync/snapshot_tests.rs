@@ -672,7 +672,7 @@ fn unreadable_or_other_confirmed_snapshot_versions_are_ignored_and_replaced() {
 /// comment lines.
 fn cargo_tag(folder: &Path) {
     fs::create_dir_all(folder).expect("target folder");
-    let mut tag = CACHE_TAG_SIGNATURE.to_vec();
+    let mut tag = CACHE_TAG_SIGNATURE.as_bytes().to_vec();
     tag.extend_from_slice(b"\n# This file is a cache directory tag created by cargo.\n");
     fs::write(folder.join(CACHE_TAG), tag).expect("write tag");
 }

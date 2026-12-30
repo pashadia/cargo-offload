@@ -33,10 +33,10 @@ pub use target_report::{
     TargetReportStep,
 };
 pub(crate) use target_units::{
-    CACHE_TAG, DOC_FOLDER, SYNCED_FOLDERS, SYNCED_HIDDEN_FILE, push_awk,
+    CACHE_TAG, DOC_FOLDER, SYNCED_FOLDERS, SYNCED_HIDDEN_FILE, push_awk, push_cargo_target_function,
 };
 pub use target_units::{
-    CopySet, DocFolder, HASHED_OUTPUT_FOLDERS, ProfileDir, TargetUnit, output_name_hashes,
-    program_rules,
+    CACHE_TAG_SIGNATURE, CopySet, DocFolder, HASHED_OUTPUT_FOLDERS, ProfileDir, TargetUnit,
+    output_name_hashes, program_rules,
 };
 pub use tracked_env::{BuildScriptEnv, EnvDifference, FingerprintJsonError};

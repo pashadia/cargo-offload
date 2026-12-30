@@ -55,6 +55,27 @@ pub enum DocFolder {
 /// marked as a target folder as well, and the snapshot leaves it out.
 pub(crate) const CACHE_TAG: &str = "CACHEDIR.TAG";
 
+/// The first bytes of a `CACHEDIR.TAG` after the specification;
+/// `tar --exclude-caches` checks the same bytes. Check with
+/// `head -c 43 target/CACHEDIR.TAG` of a folder that Cargo created.
+pub const CACHE_TAG_SIGNATURE: &str = "Signature: 8a477f597d28d172789f06886806bc55";
+
+/// Pushes the shell function `is_cargo_target <folder>`: whether the
+/// folder is a target folder that Cargo made. Cargo writes `CACHEDIR.TAG`
+/// with the signature when it creates the folder, so a folder that a failed
+/// call only named, such as a source folder, has none. Neither the folder
+/// nor the tag may be a link.
+pub(crate) fn push_cargo_target_function(text: &mut String) {
+    text.push_str(&format!(
+        r#"is_cargo_target() {{
+  [ ! -L "$1" ] && [ -f "$1/{CACHE_TAG}" ] && [ ! -L "$1/{CACHE_TAG}" ] \
+    && IFS= read -r ct_l <"$1/{CACHE_TAG}" || return 1
+  case $ct_l in '{CACHE_TAG_SIGNATURE}'*) ;; *) return 1 ;; esac
+}}
+"#
+    ));
+}
+
 /// Whether `part` is a name that Cargo gives a folder or file of a target:
 /// ASCII letters, digits, `.`, `_`, `-`, and `+`, not starting with `.`.
 /// Such a name is never `.` or `..`, holds no `/`, and is no rsync

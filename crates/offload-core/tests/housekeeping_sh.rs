@@ -25,21 +25,21 @@ use std::{
 
 use offload_core::{
     BOOTSTRAP_COMMAND, CallTime, GcRun, HostClock, Housekeeping, ManifestScope, RemoteScript,
-    ReportMarker, ScriptCommand, ScriptStep, ShellWord, TargetArgs, TargetReportStep,
+    ReportMarker, ScriptCommand, ScriptStep, ShellWord, TargetReportStep,
     limits::{GC_UNUSED_AGE, free_floor},
 };
 use tempfile::TempDir;
 
 mod support;
 use support::ProcessGroup;
+#[path = "support/cargo_target.rs"]
+mod cargo_target;
+use cargo_target::{CARGO_TAG, build_with_a_missing_manifest};
 
 /// The fixed clock of the remote host, in seconds since the Unix epoch.
 const NOW: u64 = 2_000_000_000;
 const DAY: u64 = 24 * 60 * 60;
 const GIB_IN_KIB: u64 = 1 << 20;
-
-/// The `CACHEDIR.TAG` that Cargo writes into a target folder it creates.
-const CARGO_TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n# cargo\n";
 
 fn word(value: &str) -> ShellWord {
     ShellWord::quote(value).expect("test values have no NUL byte")
@@ -616,20 +616,7 @@ fn the_floor_check_keeps_a_source_folder_that_a_failed_call_named() {
     let source = ws.join("src/crates/app/src/main.rs");
     fs::create_dir_all(source.parent().expect("a folder")).expect("sources");
     fs::write(&source, b"fn main() {}\n").expect("source");
-    let fails = ScriptCommand::new(word("sh")).arg(word("-c")).arg(word(
-        "echo 'error: manifest path `missing.toml` does not exist' >&2; exit 101",
-    ));
-    let args = TargetArgs::parse(
-        "",
-        [
-            "build",
-            "--target-dir",
-            "crates",
-            "--manifest-path",
-            "missing.toml",
-        ],
-    )
-    .expect("args");
+    let (fails, args) = build_with_a_missing_manifest();
     let script = RemoteScript::builder(path_word(&ws), path_word(&ws.join("src")), fails)
         .target_report(TargetReportStep::new(
             ReportMarker::new([0x5a; 16]),

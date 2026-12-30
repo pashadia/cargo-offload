@@ -19,7 +19,8 @@ use super::{
     programs::{ReportListing, RunInfo, push_listing, unhex},
     target_args::TargetArgs,
     target_units::{
-        DocFolder, ProfileDir, TargetUnit, is_name, push_report_units, push_settle_function,
+        DocFolder, ProfileDir, TargetUnit, is_name, push_cargo_target_function, push_report_units,
+        push_settle_function,
     },
 };
 use crate::{
@@ -176,6 +177,7 @@ impl TargetReportStep {
              fi\n",
         );
         push_settle_function(text);
+        push_cargo_target_function(text);
         let call = self.call.to_string();
         push_words(
             text,
@@ -306,10 +308,10 @@ fn push_words(text: &mut String, words: &[&str]) {
 /// command. The exit code comes back through a pipe on descriptor 5, not
 /// through a file, so a command that fills the disk of the workspace keeps
 /// its code. A command whose subshell was killed before it wrote the code,
-/// for example by the OOM killer, exits with 1. Only the wrapper holds descriptor 4. `tee` streams Cargo's
-/// standard error unchanged and captures it for an exact comparison with
-/// the metadata output; descriptor 3 keeps Cargo's standard output out of
-/// that pipeline. `cargo metadata` runs without colors, so its error reaches
+/// for example by the OOM killer, exits with 1. Only the wrapper holds
+/// descriptor 4. `tee` streams Cargo's standard error unchanged and
+/// captures it for an exact comparison with the metadata output;
+/// descriptor 3 keeps Cargo's standard output out of that pipeline. `cargo metadata` runs without colors, so its error reaches
 /// the report as plain text, although the command runs with
 /// `CARGO_TERM_COLOR=always`.
 fn metadata_wrapper(args: &[String]) -> String {
@@ -371,14 +373,11 @@ rm -f -- "$ws/metadata" "$ws/cargo-stderr" "$ws/metadata-repeated"
 "#;
 
 /// Records the target folder `$t` in `$ws/target`, by a rename, so a full
-/// disk leaves the earlier record and never an empty one. Only a folder
-/// with Cargo's `CACHEDIR.TAG` and its signature counts, and neither the
-/// folder nor the tag may be a link. Cargo
-/// writes the tag when it creates the folder, so a call that failed before
-/// that, for example with `--target-dir` naming a source folder, records
-/// nothing, and the housekeeping never deletes that folder.
-const RECORD_TARGET: &str = r#"  if [ ! -L "$t" ] && [ -f "$t/CACHEDIR.TAG" ] && [ ! -L "$t/CACHEDIR.TAG" ] && IFS= read -r tl <"$t/CACHEDIR.TAG" \
-    && [ "${tl#Signature: 8a477f597d28d172789f06886806bc55}" != "$tl" ]; then
+/// disk leaves the earlier record and never an empty one, but only a folder
+/// that Cargo made (`is_cargo_target`): a call that failed before Cargo
+/// created the folder, for example with `--target-dir` naming a source
+/// folder, records nothing, and the housekeeping never deletes that folder.
+const RECORD_TARGET: &str = r#"  if is_cargo_target "$t"; then
     if printf '%s\n' "$t" >"$ws/target.new"; then mv -f -- "$ws/target.new" "$ws/target"; \
     else rm -f -- "$ws/target.new"; fi
   fi

@@ -14,6 +14,7 @@ use super::remote_script::{LockKind, RemoteScript, ScriptStep, lock_kind_step, w
 use crate::{
     ShellWord,
     limits::{FREE_FLOOR_MAX, FREE_FLOOR_MIN, FREE_FLOOR_PERCENT, GC_UNUSED_AGE},
+    sync::push_cargo_target_function,
 };
 
 /// What `cargo offload gc` does with what it finds.
@@ -187,6 +188,7 @@ fn prelude(floor_lock: LockKind) -> String {
     text.push_str(&wait_notice(5, floor_lock, "a running free space check"));
     text.push_str(&lock_kind_step(5, "free space floor", floor_lock));
     text.push_str("}\n");
+    push_cargo_target_function(&mut text);
     text.push_str(FUNCTIONS);
     text
 }
@@ -214,8 +216,8 @@ const MEASURE_AWK: &str = "NR == 2 && $2 ~ /^[0-9]+$/ && $4 ~ /^[0-9]+$/ { f = i
 /// - `hk_workspaces`: `<time> <key>` for each workspace, the least recently
 ///   used first: the file time of its `last-use`, else of its folder.
 /// - `hk_target <workspace>`: the target folder that its last report named,
-///   when it lies inside its work tree and holds Cargo's `CACHEDIR.TAG`
-///   with its signature, not as a link; the record holds the physical path
+///   when it lies inside its work tree and is a target folder that Cargo
+///   made (`is_cargo_target`); the record holds the physical path
 ///   of the work tree, as `root` does. The tag keeps a source folder that
 ///   an older version recorded after a failed call from being deleted.
 /// - `hk_alive <key>`: the workspace exists, and this run has not deleted
@@ -241,8 +243,8 @@ hk_workspaces() {
 hk_target() {
   hk_t=$(cat -- "$1/target" 2>/dev/null) && hk_t=$(CDPATH= cd -- "$hk_t" 2>/dev/null && pwd -P) || return 1
   case $hk_t in "$1"/src/?*) ;; *) return 1 ;; esac
-  [ -f "$hk_t/CACHEDIR.TAG" ] && [ ! -L "$hk_t/CACHEDIR.TAG" ] && IFS= read -r hk_l <"$hk_t/CACHEDIR.TAG" || return 1
-  case $hk_l in 'Signature: 8a477f597d28d172789f06886806bc55'*) printf '%s\n' "$hk_t" ;; *) return 1 ;; esac
+  is_cargo_target "$hk_t" || return 1
+  printf '%s\n' "$hk_t"
 }
 hk_alive() {
   [ -d "$root/ws/$1" ] || return 1
