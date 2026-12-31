@@ -9,10 +9,11 @@
 //! FIFO, for a lock, or for a waiter in `/proc/locks`.
 
 use std::{
-    fs::{self, File, FileTimes, OpenOptions},
+    fs::{self, File, FileTimes, OpenOptions, Permissions},
     io::{BufRead, BufReader, Read, Write},
     os::unix::{
-        fs::{MetadataExt, symlink},
+        ffi::OsStrExt,
+        fs::{MetadataExt, PermissionsExt, symlink},
         process::CommandExt,
     },
     path::{Path, PathBuf},
@@ -114,21 +115,18 @@ struct Host {
 
 impl Host {
     fn new() -> Self {
+        Self::with_state_folder("state folder's")
+    }
+
+    /// A host whose state folder has the name `name`.
+    fn with_state_folder(name: &str) -> Self {
         let dir = TempDir::new().expect("temp dir");
         let base = fs::canonicalize(dir.path()).expect("temp dir path");
-        let root = base.join("state folder's");
+        let root = base.join(name);
         let (df, bin) = (base.join("df"), base.join("bin"));
         for folder in [&root, &df, &bin] {
             fs::create_dir(folder).expect("create folder");
         }
-        let fake = bin.join("df");
-        fs::write(&fake, FAKE_DF).expect("write fake df");
-        let status = Command::new("chmod")
-            .arg("+x")
-            .arg(&fake)
-            .status()
-            .expect("chmod runs");
-        assert!(status.success());
         mkfifo(&df.join("events"));
         mkfifo(&df.join("go"));
         let host = Self {
@@ -137,8 +135,16 @@ impl Host {
             df,
             bin,
         };
+        host.fake_tool("df", FAKE_DF);
         host.disk(1000 * GIB_IN_KIB, 900 * GIB_IN_KIB, 0, &[]);
         host
+    }
+
+    /// Puts the script `text` before the tool `name` of the host.
+    fn fake_tool(&self, name: &str, text: &str) {
+        let path = self.bin.join(name);
+        fs::write(&path, text).expect("write fake tool");
+        fs::set_permissions(&path, Permissions::from_mode(0o755)).expect("make it executable");
     }
 
     /// The fake disk: `total` and `free` KiB, and `step` KiB more free
@@ -172,6 +178,14 @@ impl Host {
         fs::write(ws.join("layout-version"), "1\n").expect("current layout");
         fs::write(ws.join("last-use"), b"").expect("last-use");
         set_age(&ws.join("last-use"), age);
+        target
+    }
+
+    /// [`workspace`](Self::workspace) as a call that was cut off leaves it:
+    /// no record names the target folder that Cargo made.
+    fn unrecorded_workspace(&self, key: &str) -> PathBuf {
+        let target = self.workspace(key, 5 * DAY);
+        fs::remove_file(self.workspace_dir(key).join("target")).expect("record");
         target
     }
 
@@ -670,6 +684,114 @@ fn the_floor_check_keeps_a_recorded_folder_without_the_tag_of_cargo() {
     assert!(other_signature.exists(), "another signature");
     assert!(linked_tag.exists(), "a tag that is a link");
     assert!(!tagged.exists(), "the tag of Cargo");
+}
+
+/// Runs a floor check from another workspace on a disk that stays below
+/// the floor, so it deletes each target folder that it may delete.
+fn check_a_full_disk(host: Host) -> Host {
+    let current = key('c');
+    host.disk(100 * GIB_IN_KIB, GIB_IN_KIB, 0, &[]);
+    fs::create_dir_all(host.workspace_dir(&current).join("src")).expect("current");
+    let call = FloorCall { host, current };
+    call.run();
+    call.host
+}
+
+/// A call that was cut off before its report, such as the first one of a
+/// workspace, leaves no record of its target folder, and a full disk could
+/// leave an empty one. The check then takes `src/target` when it is a
+/// folder that Cargo made, under the same rules as a recorded folder.
+#[test]
+fn the_floor_check_deletes_the_target_that_a_cut_off_call_did_not_record() {
+    let host = Host::new();
+    let [missing, empty, in_use, dead_link, linked_record, linked] =
+        ['a', 'b', 'd', 'e', 'f', '1'].map(|digit| host.unrecorded_workspace(&key(digit)));
+    fs::write(host.workspace_dir(&key('b')).join("target"), "").expect("empty record");
+    let _in_use = hold_lock(&host.workspace_dir(&key('d')).join("lock"));
+    symlink("gone", host.workspace_dir(&key('e')).join("target")).expect("link");
+    let ws = host.workspace_dir(&key('f'));
+    fs::write(ws.join("elsewhere"), linked_record.as_os_str().as_bytes()).expect("record");
+    symlink("elsewhere", ws.join("target")).expect("link");
+    let elsewhere = linked.with_file_name("elsewhere");
+    fs::rename(&linked, &elsewhere).expect("move");
+    symlink("elsewhere", &linked).expect("link");
+
+    let _host = check_a_full_disk(host);
+
+    assert!(!missing.exists(), "no record");
+    assert!(!empty.exists(), "an empty record");
+    assert!(in_use.exists(), "a workspace in use");
+    assert!(dead_link.exists(), "a record that is a dead link");
+    assert!(linked_record.exists(), "a record that is a link");
+    assert!(
+        elsewhere.exists(),
+        "a link to a tagged folder of the worktree"
+    );
+}
+
+/// Spaces and newlines in the path lead the check to no other folder: the
+/// state folder has a name whose first line names a folder beside it, and
+/// the work tree has tagged folders whose names start with `target`.
+#[test]
+fn the_floor_check_finds_an_unrecorded_target_below_spaces_and_newlines() {
+    let host = Host::with_state_folder("state \n folder's");
+    let target = host.unrecorded_workspace(&key('a'));
+    let untagged = host.unrecorded_workspace(&key('b'));
+    fs::remove_file(untagged.join("CACHEDIR.TAG")).expect("tag");
+    let first_line = host.root.with_file_name("state ");
+    let beside = [
+        first_line,
+        target.with_file_name("target\n"),
+        target.with_file_name("target copy"),
+        target.with_file_name("target\ncopy"),
+    ];
+    for folder in &beside {
+        fs::create_dir(folder).expect("folder");
+        fs::write(folder.join("CACHEDIR.TAG"), CARGO_TAG).expect("tag");
+    }
+
+    let _host = check_a_full_disk(host);
+
+    assert!(!target.exists(), "the target folder");
+    assert!(untagged.exists(), "a folder without the tag");
+    for folder in &beside {
+        assert!(folder.join("CACHEDIR.TAG").exists(), "{folder:?}");
+    }
+}
+
+/// A fake `flock` for the moment between the open of a workspace lock and
+/// the lock: another process deletes the workspace, and a new call makes
+/// it again and holds its new lock. The state folder is the current folder
+/// of the script.
+const FLOCK_AFTER_A_NEW_CALL: &str = r#"#!/bin/sh
+if [ "$*" = '-n 9' ] && [ -d "$FAKE_DF_DIR/new" ]; then
+  for ws in "$FAKE_DF_DIR/../state folder's/ws"/*; do
+    mv "$ws" "$FAKE_DF_DIR/old" && mv "$FAKE_DF_DIR/new" "$ws" || exit 9
+  done
+fi
+PATH=${PATH#*:}
+exec flock "$@"
+"#;
+
+/// The lock of a deleted workspace protects nothing: a new call of the
+/// same worktree locks a new file.
+#[test]
+fn gc_keeps_the_target_of_a_call_that_made_the_workspace_again() {
+    let host = Host::new();
+    let target = host.unrecorded_workspace(&key('a'));
+    let new = host.df.join("new");
+    fs::create_dir_all(new.join("src/target")).expect("new target");
+    fs::write(new.join("src/target").join("CACHEDIR.TAG"), CARGO_TAG).expect("tag");
+    let _new_call = hold_lock(&new.join("lock"));
+    host.fake_tool("flock", FLOCK_AFTER_A_NEW_CALL);
+    host.disk(100 * GIB_IN_KIB, GIB_IN_KIB, 0, &[]);
+
+    let output = host.gc(GcRun::Delete);
+
+    assert!(host.df.join("old").exists(), "the fake flock ran: {output}");
+    assert!(target.exists(), "{output}");
+    let kept = format!("kept the target folder of workspace {}: in use", key('a'));
+    assert!(output.lines().any(|line| line == kept), "{output}");
 }
 
 #[test]
