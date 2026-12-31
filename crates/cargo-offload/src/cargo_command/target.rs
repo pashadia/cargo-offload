@@ -17,9 +17,10 @@ use std::{
 };
 
 use offload_core::{
-    BuildScriptEnv, CallTime, CargoBuildEnv, CargoTarget, CopySet, DocFolder, EnvDifference,
-    FingerprintJsonError, HASHED_OUTPUT_FOLDERS, ManifestScope, ProfileDir, RemoteRsync,
-    RepositoryKey, TargetReport, TargetReportError, TargetUnit, WorktreeKey, WrittenUnit,
+    BuildScriptEnv, CACHE_TAG_SIGNATURE, CallTime, CargoBuildEnv, CargoTarget, CopySet, DocFolder,
+    EnvDifference, FingerprintJsonError, HASHED_OUTPUT_FOLDERS, ManifestScope, ProfileDir,
+    RemoteRsync, RepositoryKey, TargetReport, TargetReportError, TargetUnit, WorktreeKey,
+    WrittenUnit,
     dashboard::{RsyncProgress, RsyncRecord},
     output_name_hashes, program_rules,
 };
@@ -33,7 +34,7 @@ use super::local_copy::{
 };
 use crate::{
     local_state::{read_versioned_state_file, write_versioned_state_file},
-    sync::snapshot::{CACHE_TAG, CACHE_TAG_SIGNATURE, is_tagged},
+    sync::snapshot::{CACHE_TAG, is_tagged},
 };
 
 /// The oldest rsync that takes `--modify-window=-1`, which the receiving
@@ -328,7 +329,7 @@ fn tag(dir: &Path) -> Result<(), TargetSyncError> {
     if is_tagged(dir) {
         return Ok(());
     }
-    let mut text = CACHE_TAG_SIGNATURE.to_vec();
+    let mut text = CACHE_TAG_SIGNATURE.as_bytes().to_vec();
     text.extend_from_slice(
         b"\n# This file is a cache directory tag created by cargo-offload for a Cargo \
           target folder.\n# For information about cache directory tags see \

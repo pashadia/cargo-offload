@@ -35,6 +35,9 @@ use tempfile::TempDir;
 
 mod support;
 use support::ProcessGroup;
+#[path = "support/cargo_target.rs"]
+mod cargo_target;
+use cargo_target::{CARGO_TAG, build_with_a_missing_manifest};
 
 const OLD: &str = "200001010000";
 
@@ -302,6 +305,7 @@ fn the_report_gives_each_unit_the_call_that_wrote_it() {
         for path in this_call.iter().chain(&kept).chain(&kept_units) {
             stamped(&target.join(path), OLD);
         }
+        fs::write(target.join("CACHEDIR.TAG"), CARGO_TAG).expect("tag");
         for path in kept_units {
             fs::File::options()
                 .write(true)
@@ -666,19 +670,31 @@ if [ -e "$1/target" ]; then cat "$1/target" >"$2"; fi
 if [ -e "$1/target.new" ]; then echo leftover >>"$2"; fi
 exit "$rc""#;
 
-/// Runs a call whose command fills the disk of the workspace, and returns
-/// the record of the target folder after it, `None` without a record.
-/// `earlier` is the record of an earlier call. `None` for the whole result
-/// when this host gives a user no mount namespace.
-fn record_after_a_full_disk(earlier: &str) -> Option<Option<String>> {
+/// What a call on a full disk left: the record of the target folder after
+/// it, `None` without a record, and the exit code of the script.
+struct FullDiskCall {
+    record: Option<String>,
+    code: Option<i32>,
+    stderr: String,
+}
+
+/// Runs a call whose command fills the disk of the workspace and then exits
+/// with `code`, with the target arguments `args`. `earlier` is the record
+/// of an earlier call. `None` when this host gives a user no mount
+/// namespace. The command exits with 98 when the disk still takes a write.
+fn call_on_a_full_disk(args: TargetArgs, code: i32, earlier: &str) -> Option<FullDiskCall> {
     let temp = TempDir::new().expect("temp dir");
     let root = fs::canonicalize(temp.path()).expect("canonical");
     let (tree, ws) = (root.join("tree"), root.join("ws"));
     fs::create_dir_all(tree.join("out")).expect("target");
+    fs::write(tree.join("out/CACHEDIR.TAG"), CARGO_TAG).expect("tag");
     fs::create_dir(&ws).expect("workspace");
     let fill = ScriptCommand::new(word("sh"))
         .arg(word("-c"))
-        .arg(word("cat /dev/zero >\"$1/fill\" 2>/dev/null || :"))
+        .arg(word(&format!(
+            "cat /dev/zero >\"$1/fill\" 2>/dev/null; \
+             if printf x >\"$1/probe\" 2>/dev/null; then exit 98; fi; exit {code}"
+        )))
         .arg(word("sh"))
         .arg(path_word(&ws));
     let script = RemoteScript::builder(path_word(&ws), path_word(&tree), fill)
@@ -687,7 +703,7 @@ fn record_after_a_full_disk(earlier: &str) -> Option<Option<String>> {
             path_word(&tree),
             CallTime::from_nanos(THIS_CALL),
             None,
-            TargetArgs::parse("", ["build", "--target-dir", "out"]).expect("args"),
+            args,
             ManifestScope::None,
         ))
         .build();
@@ -708,16 +724,30 @@ fn record_after_a_full_disk(earlier: &str) -> Option<Option<String>> {
     let output = child.wait_with_output().expect("wait");
     group.disarm();
     drop(stdin);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     if output.status.code() == Some(99) || stderr.contains("unshare: ") {
         return None;
     }
     sent.expect("write script");
+    Some(FullDiskCall {
+        record: fs::read_to_string(record).ok(),
+        code: output.status.code(),
+        stderr,
+    })
+}
+
+/// A call with `--target-dir out` whose command fills the disk and exits
+/// with 0; the record of the target folder after it, `None` without one.
+fn record_after_a_full_disk(earlier: &str) -> Option<Option<String>> {
+    let args = TargetArgs::parse("", ["build", "--target-dir", "out"]).expect("args");
+    let call = call_on_a_full_disk(args, 0, earlier)?;
+    assert_eq!(call.code, Some(0), "{}", call.stderr);
     assert!(
-        stderr.contains("rror") || stderr.contains("No space left"),
-        "the disk was full while the script wrote: {output:?}"
+        call.stderr.contains("rror") || call.stderr.contains("No space left"),
+        "the disk was full while the script wrote: {}",
+        call.stderr
     );
-    Some(fs::read_to_string(record).ok())
+    Some(call.record)
 }
 
 /// A disk that is full while the script records the target folder leaves
@@ -735,5 +765,118 @@ fn a_full_disk_leaves_no_empty_record_of_the_target_folder() {
     assert!(
         later == "/earlier/target\n" || later.ends_with("/tree/out\n"),
         "the later call left {later:?}"
+    );
+}
+
+/// The exit code of Cargo reaches the client when Cargo filled the disk of
+/// the workspace, also through the wrapper that runs `cargo metadata`
+/// after it: a file for the code would stay empty there.
+#[test]
+fn a_full_disk_keeps_the_exit_code_of_cargo() {
+    let Some(call) = call_on_a_full_disk(TargetArgs::default(), 101, "") else {
+        eprintln!("skipped: no mount namespace for a user on this host");
+        return;
+    };
+    assert_eq!(call.code, Some(101), "{}", call.stderr);
+}
+
+/// The `CACHEDIR.TAG` of the folder that a call names as its target.
+enum TagCase {
+    NoTag,
+    /// A regular file with this text.
+    Text(&'static str),
+    /// A link to a file with Cargo's tag.
+    LinkedTag,
+    /// The folder itself is a link to a folder with Cargo's tag.
+    LinkedFolder,
+}
+
+/// Only a folder that Cargo made, with its `CACHEDIR.TAG` and the
+/// signature, replaces the record of the target folder. A call that failed
+/// before Cargo wrote into the folder, such as one with `--target-dir`
+/// naming a source folder, leaves the earlier record, so the housekeeping
+/// never takes that folder for a target.
+#[test]
+fn only_a_folder_that_cargo_made_is_recorded() {
+    let earlier = "/earlier/target\n";
+    for (name, tag, recorded) in [
+        ("no tag", TagCase::NoTag, false),
+        (
+            "another signature",
+            TagCase::Text("Signature: 0000\n"),
+            false,
+        ),
+        ("a tag that is a link", TagCase::LinkedTag, false),
+        (
+            "a target folder that is a link",
+            TagCase::LinkedFolder,
+            false,
+        ),
+        ("the tag of Cargo", TagCase::Text(CARGO_TAG), true),
+    ] {
+        println!("step: {name}");
+        let temp = TempDir::new().expect("temp dir");
+        let root = fs::canonicalize(temp.path()).expect("canonical");
+        let crates = root.join("crates");
+        stamped(&crates.join("app/src/main.rs"), OLD);
+        match tag {
+            TagCase::NoTag => {}
+            TagCase::Text(text) => fs::write(crates.join("CACHEDIR.TAG"), text).expect("tag"),
+            TagCase::LinkedTag => {
+                fs::write(root.join("tag"), CARGO_TAG).expect("tag");
+                symlink(root.join("tag"), crates.join("CACHEDIR.TAG")).expect("link");
+            }
+            TagCase::LinkedFolder => {
+                let real = root.join("real");
+                stamped(&real.join("app/src/main.rs"), OLD);
+                fs::write(real.join("CACHEDIR.TAG"), CARGO_TAG).expect("tag");
+                fs::remove_dir_all(&crates).expect("sources");
+                symlink(&real, &crates).expect("link");
+            }
+        }
+        fs::create_dir(root.join("ws")).expect("workspace");
+        fs::write(root.join("ws/target"), earlier).expect("earlier record");
+        let (fails, args) = build_with_a_missing_manifest();
+
+        let (_, report) = run_code(
+            &root,
+            fails,
+            args,
+            &Metadata::Fails("error: not called"),
+            RemoteRsync::Present,
+            101,
+        );
+
+        assert_eq!(report.target(), &CargoTarget::Worktree("crates".to_owned()));
+        let record = fs::read_to_string(root.join("ws/target")).expect("record");
+        let expected = if recorded {
+            format!("{}\n", crates.display())
+        } else {
+            earlier.to_owned()
+        };
+        assert_eq!(record, expected);
+        assert!(crates.join("app/src/main.rs").exists());
+    }
+}
+
+/// When the subshell around the command dies before it passes on the exit
+/// code, as under the OOM killer, the call fails with 1, not with the
+/// shell's error about an empty number.
+#[test]
+fn a_killed_wrapper_subshell_fails_with_one() {
+    let temp = TempDir::new().expect("temp dir");
+    let root = fs::canonicalize(temp.path()).expect("canonical");
+    let target = root.join("target");
+    let killer = ScriptCommand::new(word("sh"))
+        .arg(word("-c"))
+        .arg(word("kill -9 \"$PPID\""));
+
+    run_code(
+        &root,
+        killer,
+        TargetArgs::default(),
+        &Metadata::Target(&target),
+        RemoteRsync::Present,
+        1,
     );
 }

@@ -19,7 +19,8 @@ use super::{
     programs::{ReportListing, RunInfo, push_listing, unhex},
     target_args::TargetArgs,
     target_units::{
-        DocFolder, ProfileDir, TargetUnit, is_name, push_report_units, push_settle_function,
+        DocFolder, ProfileDir, TargetUnit, is_name, push_cargo_target_function, push_report_units,
+        push_settle_function,
     },
 };
 use crate::{
@@ -176,6 +177,7 @@ impl TargetReportStep {
              fi\n",
         );
         push_settle_function(text);
+        push_cargo_target_function(text);
         let call = self.call.to_string();
         push_words(
             text,
@@ -221,9 +223,8 @@ impl TargetReportStep {
     /// Before the listing, the units of this call get its T on the remote
     /// host as well, so the next remote Cargo sees an edit made during this
     /// build as newer than its unit (D-043). The script then adds this call
-    /// to `$ws/settled` and records the target folder in `$ws/target`, by a
-    /// rename, so a full disk leaves the earlier record and never an empty
-    /// one.
+    /// to `$ws/settled` and records the target folder in `$ws/target` when
+    /// Cargo made it (see [`RECORD_TARGET`]).
     ///
     /// Cargo names its folder as it sees it: in the namespace below the
     /// local worktree `namespace_worktree`, else below the remote work
@@ -271,10 +272,9 @@ impl TargetReportStep {
         push_words(
             text,
             &[
-                "if [ -n \"$t\" ]; then\n  \
-                 if printf '%s\\n' \"$t\" >\"$ws/target.new\"; then mv -f -- \"$ws/target.new\" \"$ws/target\"; \
-                 else rm -f -- \"$ws/target.new\"; fi\n  \
-                 if settle_units ",
+                "if [ -n \"$t\" ]; then\n",
+                RECORD_TARGET,
+                "  if settle_units ",
                 &call,
                 " \"$t\"; then printf '%s\\n' ",
                 &call,
@@ -305,18 +305,22 @@ fn push_words(text: &mut String, words: &[&str]) {
 /// Runs the command (`"$@"`), then `cargo metadata --no-deps
 /// --format-version 1` with `args` in the same environment and folder, with
 /// both of its outputs on descriptor 4, and exits with the exit code of the
-/// command. Only the wrapper holds descriptor 4. `tee` streams Cargo's
-/// standard error unchanged and captures it for an exact comparison with
-/// the metadata output; descriptor 3 keeps Cargo's standard output out of
-/// that pipeline. `cargo metadata` runs without colors, so its error reaches
+/// command. The exit code comes back through a pipe on descriptor 5, not
+/// through a file, so a command that fills the disk of the workspace keeps
+/// its code. A command whose subshell was killed before it wrote the code,
+/// for example by the OOM killer, exits with 1. Only the wrapper holds
+/// descriptor 4. `tee` streams Cargo's standard error unchanged and
+/// captures it for an exact comparison with the metadata output;
+/// descriptor 3 keeps Cargo's standard output out of that pipeline. `cargo metadata` runs without colors, so its error reaches
 /// the report as plain text, although the command runs with
 /// `CARGO_TERM_COLOR=always`.
 fn metadata_wrapper(args: &[String]) -> String {
     let mut text = String::from(
         r#"ws=$(readlink /proc/self/fd/4)
 ws=${ws%/*}
-{ { "$@" 4>&- 2>&1 1>&3; printf '%s\n' "$?" >"$ws/cargo-status"; } | tee "$ws/cargo-stderr" 4>&- >&2
-rc=$(cat "$ws/cargo-status")
+{
+rc=$({ { "$@" 4>&- 5>&- 2>&1 1>&3; printf '%s\n' "$?" >&5; } | tee "$ws/cargo-stderr" 4>&- 5>&- >&2; } 5>&1)
+rc=${rc:-1}
 CARGO_TERM_COLOR=never cargo metadata --no-deps --format-version 1"#,
     );
     for arg in args {
@@ -331,7 +335,6 @@ if [ "$rc" -ne 0 ] && cmp -s "$ws/cargo-stderr" "$ws/metadata"; then
 else
   rm -f -- "$ws/metadata-repeated"
 fi
-rm -f -- "$ws/cargo-status"
 exit "$rc"
 } 3>&1"#,
     );
@@ -367,6 +370,17 @@ else
   printf 'target-outside %s\n' "$td"
 fi
 rm -f -- "$ws/metadata" "$ws/cargo-stderr" "$ws/metadata-repeated"
+"#;
+
+/// Records the target folder `$t` in `$ws/target`, by a rename, so a full
+/// disk leaves the earlier record and never an empty one, but only a folder
+/// that Cargo made (`is_cargo_target`): a call that failed before Cargo
+/// created the folder, for example with `--target-dir` naming a source
+/// folder, records nothing, and the housekeeping never deletes that folder.
+const RECORD_TARGET: &str = r#"  if is_cargo_target "$t"; then
+    if printf '%s\n' "$t" >"$ws/target.new"; then mv -f -- "$ws/target.new" "$ws/target"; \
+    else rm -f -- "$ws/target.new"; fi
+  fi
 "#;
 
 /// The call markers, then each profile folder of `$t` with its units since

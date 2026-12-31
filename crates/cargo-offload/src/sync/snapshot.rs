@@ -22,8 +22,8 @@ use std::{
 };
 
 use offload_core::{
-    CommitId, CommitIdError, FileTimes, MetadataError, ObjectFormat, OutsideItems, OutsideTree,
-    SyncPlan, TimeScope,
+    CACHE_TAG_SIGNATURE, CommitId, CommitIdError, FileTimes, MetadataError, ObjectFormat,
+    OutsideItems, OutsideTree, SyncPlan, TimeScope,
 };
 
 use super::{
@@ -74,11 +74,6 @@ const EMPTY_TREE_SHA256: &str = "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b
 /// target folder that Cargo itself creates, and the target sync writes it
 /// into every local target folder.
 pub(crate) const CACHE_TAG: &str = "CACHEDIR.TAG";
-
-/// The first bytes of a `CACHEDIR.TAG` after the specification;
-/// `tar --exclude-caches` checks the same bytes. Check with
-/// `head -c 43 target/CACHEDIR.TAG` of a folder that Cargo created.
-pub(crate) const CACHE_TAG_SIGNATURE: &[u8; 43] = b"Signature: 8a477f597d28d172789f06886806bc55";
 
 /// The git folders of one worktree.
 #[derive(Debug)]
@@ -601,7 +596,7 @@ pub(crate) fn is_tagged(dir: &Path) -> bool {
     let mut head = [0; CACHE_TAG_SIGNATURE.len()];
     File::open(dir.join(CACHE_TAG))
         .and_then(|mut tag| tag.read_exact(&mut head))
-        .is_ok_and(|()| &head == CACHE_TAG_SIGNATURE)
+        .is_ok_and(|()| head == CACHE_TAG_SIGNATURE.as_bytes())
 }
 
 /// A snapshot commit, the local times of its files, the tree of its
