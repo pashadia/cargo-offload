@@ -220,12 +220,14 @@ const MEASURE_AWK: &str = "NR == 2 && $2 ~ /^[0-9]+$/ && $4 ~ /^[0-9]+$/ { f = i
 ///   `length` lowercase letters and digits (64 for a workspace or
 ///   repository key, 32 for a derivation hash). The housekeeping never
 ///   touches another folder.
-/// - `hk_size <folder>`: its size in KiB, 0 when it is gone.
+/// - `hk_size <folder>`: its size in KiB, 0 when it is gone. `hk_add_size
+///   <folder>` adds it to `hk_size`.
 /// - `hk_workspaces`: `<time> <key>` for each workspace, the least recently
 ///   used first: the file time of its `last-use`, else of its folder.
 /// - `hk_target <workspace>`: the target folder that its last report named,
 ///   when it lies inside its work tree and is a target folder that Cargo
-///   made (`is_cargo_target`); the record holds the physical path
+///   made or built in, and the floor deletes only its parts
+///   (`cargo_parts`); the record holds the physical path
 ///   of the work tree, as `root` does. The tag keeps a source folder that
 ///   an older version recorded after a failed call from being deleted.
 ///   Without a record, because no call of the workspace got to its report,
@@ -246,6 +248,9 @@ const FUNCTIONS: &str = r#"hk_name() {
 hk_size() {
   du -sk -- "$1" 2>/dev/null | awk 'NR == 1 { s = $1 } END { print s + 0 }'
 }
+hk_add_size() {
+  hk_size=$((hk_size + $(hk_size "$1")))
+}
 hk_workspaces() {
   for hk_w in "$root"/ws/*; do
     hk_name "${hk_w##*/}" 64 && [ -d "$hk_w" ] || continue
@@ -263,7 +268,7 @@ hk_target() {
   fi
   hk_t=$(CDPATH= cd -- "$hk_t" 2>/dev/null && pwd -P) || return 1
   case $hk_t in "$1"/src/?*) ;; *) return 1 ;; esac
-  is_cargo_target "$hk_t" || return 1
+  cargo_parts "$hk_t" true || return 1
   printf '%s\n' "$hk_t"
 }
 hk_alive() {
@@ -293,18 +298,20 @@ hk_floor() {
     if hk_dir=$(hk_target "$hk_w"); then
       case $hk_run in
       check)
-        rm -rf -- "$hk_dir"
+        cargo_parts "$hk_dir" rm -rf --
         hk_measure || hk_free=$hk_floor
         ;;
       delete)
-        hk_size=$(hk_size "$hk_dir")
-        rm -rf -- "$hk_dir"
+        hk_size=0
+        cargo_parts "$hk_dir" hk_add_size
+        cargo_parts "$hk_dir" rm -rf --
         hk_freed=$((hk_freed + hk_size))
         echo "deleted the target folder of workspace $hk_key: $(hk_kib "$hk_size")"
         hk_measure || hk_free=$hk_floor
         ;;
       list)
-        hk_size=$(hk_size "$hk_dir")
+        hk_size=0
+        cargo_parts "$hk_dir" hk_add_size
         hk_freed=$((hk_freed + hk_size))
         hk_free=$((hk_free + hk_size))
         echo "would delete the target folder of workspace $hk_key: $(hk_kib "$hk_size")"

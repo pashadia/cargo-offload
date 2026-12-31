@@ -60,17 +60,61 @@ pub(crate) const CACHE_TAG: &str = "CACHEDIR.TAG";
 /// `head -c 43 target/CACHEDIR.TAG` of a folder that Cargo created.
 pub const CACHE_TAG_SIGNATURE: &str = "Signature: 8a477f597d28d172789f06886806bc55";
 
-/// Pushes the shell function `is_cargo_target <folder>`: whether the
-/// folder is a target folder that Cargo made. Cargo writes `CACHEDIR.TAG`
-/// with the signature when it creates the folder, so a folder that a failed
-/// call only named, such as a source folder, has none. Neither the folder
-/// nor the tag may be a link.
+/// Pushes the shell functions `is_cargo_target <folder>`: whether the
+/// folder is a target folder that Cargo made, and `cargo_parts <folder>
+/// <command...>`: runs the command on each part of the folder that the
+/// housekeeping may delete, and fails when there is none.
+///
+/// Cargo writes `CACHEDIR.TAG` with the signature when it creates the
+/// folder, so a folder that a failed call only named, such as a source
+/// folder, has none. Neither the folder nor the tag may be a link. Such a
+/// folder is its only part.
+///
+/// Cargo also builds in a folder that it did not create: after a first
+/// call with `--target-dir target/check`, `target/` is a plain parent, and a
+/// later plain build puts its profile folders there. When a folder without
+/// the tag has a direct child with the tag, its parts are its direct
+/// children that are profile folders without the tag (`ct_profile`): a
+/// regular `.cargo-lock` and a unit folder of either layout, `.fingerprint/`
+/// or `deps/` (older layout) or `build/<package>/<hash>/fingerprint/`
+/// (build-dir layout), none of them a link, nor any folder on the way. The folder itself, the tagged
+/// children, and every other file stay.
 pub(crate) fn push_cargo_target_function(text: &mut String) {
     text.push_str(&format!(
         r#"is_cargo_target() {{
   [ ! -L "$1" ] && [ -f "$1/{CACHE_TAG}" ] && [ ! -L "$1/{CACHE_TAG}" ] \
     && IFS= read -r ct_l <"$1/{CACHE_TAG}" || return 1
   case $ct_l in '{CACHE_TAG_SIGNATURE}'*) ;; *) return 1 ;; esac
+}}
+ct_profile() {{
+  [ ! -L "$1" ] && [ -f "$1/.cargo-lock" ] && [ ! -L "$1/.cargo-lock" ] \
+    && ! is_cargo_target "$1" || return 1
+  for ct_m in "$1/.fingerprint" "$1/deps"; do
+    [ -d "$ct_m" ] && [ ! -L "$ct_m" ] && return 0
+  done
+  [ ! -L "$1/build" ] || return 1
+  for ct_m in "$1"/build/*/*/fingerprint; do
+    ct_h=${{ct_m%/fingerprint}}
+    [ -d "$ct_m" ] && [ ! -L "$ct_m" ] && [ ! -L "$ct_h" ] && [ ! -L "${{ct_h%/*}}" ] && return 0
+  done
+  return 1
+}}
+cargo_parts() {{
+  ct_d=$1
+  shift
+  if is_cargo_target "$ct_d"; then "$@" "$ct_d"; return 0; fi
+  [ ! -L "$ct_d" ] || return 1
+  ct_c=
+  for ct_f in "$ct_d"/*; do is_cargo_target "$ct_f" && ct_c=1; done
+  [ -n "$ct_c" ] || return 1
+  ct_p=1
+  for ct_f in "$ct_d"/*; do
+    if ct_profile "$ct_f"; then
+      "$@" "$ct_f"
+      ct_p=0
+    fi
+  done
+  return "$ct_p"
 }}
 "#
     ));

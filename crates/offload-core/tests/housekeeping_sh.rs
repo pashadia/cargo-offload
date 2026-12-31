@@ -26,7 +26,7 @@ use std::{
 
 use offload_core::{
     BOOTSTRAP_COMMAND, CallTime, GcRun, HostClock, Housekeeping, ManifestScope, RemoteScript,
-    ReportMarker, ScriptCommand, ScriptStep, ShellWord, TargetReportStep,
+    ReportMarker, ScriptCommand, ScriptStep, ShellWord, TargetArgs, TargetReportStep,
     limits::{GC_UNUSED_AGE, free_floor},
 };
 use tempfile::TempDir;
@@ -684,6 +684,255 @@ fn the_floor_check_keeps_a_recorded_folder_without_the_tag_of_cargo() {
     assert!(other_signature.exists(), "another signature");
     assert!(linked_tag.exists(), "a tag that is a link");
     assert!(!tagged.exists(), "the tag of Cargo");
+}
+
+/// Runs a call of workspace `ws` with the target report: `command`, then
+/// the report for the target arguments `args`, at the call time `call`.
+fn run_call(host: &Host, ws: &Path, command: ScriptCommand, args: &[&str], call: u64) {
+    let args = TargetArgs::parse("", args.iter().copied()).expect("no NUL byte");
+    let script = RemoteScript::builder(path_word(ws), path_word(&ws.join("src")), command)
+        .target_report(TargetReportStep::new(
+            ReportMarker::new([0x5a; 16]),
+            path_word(&ws.join("src")),
+            CallTime::from_nanos(call),
+            None,
+            args,
+            ManifestScope::None,
+        ))
+        .build();
+    let output = host.run(&script);
+    assert!(output.status.success(), "{output:?}");
+}
+
+/// A stand-in for a Cargo build in the target folder `$1` of the work tree
+/// that writes the profile folder `$2` with one unit of the build-dir
+/// layout and, when the target folder is new,
+/// Cargo's `CACHEDIR.TAG` (`$3`) as Cargo does.
+const CARGO_BUILD: &str = r#"[ -d "$1" ] || { mkdir -p "$1" && printf '%s' "$3" >"$1/CACHEDIR.TAG"; } || exit 1
+mkdir -p "$1/$2/build/app/1111111111111111/fingerprint" && : >"$1/$2/.cargo-lock" \
+  && echo binary >"$1/$2/app""#;
+
+fn cargo_build(target: &Path, profile: &str) -> ScriptCommand {
+    ScriptCommand::new(word("sh"))
+        .arg(word("-c"))
+        .arg(word(CARGO_BUILD))
+        .arg(word("sh"))
+        .arg(path_word(target))
+        .arg(word(profile))
+        .arg(word(CARGO_TAG))
+}
+
+/// After a first call with `--target-dir target/check`, `target/` is a
+/// plain parent that Cargo did not create and never tags. A later plain
+/// build puts `target/debug` there; the report records `target/`, and the
+/// floor check frees `target/debug` only.
+#[test]
+fn the_floor_check_frees_a_profile_folder_in_a_folder_that_cargo_did_not_create() {
+    let host = Host::new();
+    let ws = host.workspace_dir(&key('a'));
+    let target = host.workspace(&key('a'), 5 * DAY);
+    fs::remove_dir_all(&target).expect("no target yet");
+    fs::remove_file(ws.join("target")).expect("no record yet");
+
+    println!("step: cargo check --target-dir target/check");
+    let check = cargo_build(&target.join("check"), "debug");
+    run_call(
+        &host,
+        &ws,
+        check,
+        &["check", "--target-dir", "target/check"],
+        30,
+    );
+    assert!(
+        !target.join("CACHEDIR.TAG").exists(),
+        "Cargo made only check/"
+    );
+
+    println!("step: cargo build");
+    host.fake_tool(
+        "cargo",
+        &format!(
+            "#!/bin/sh\ncat <<'EOF'\n{{\"packages\":[],\"resolve\":null,\
+             \"target_directory\":\"{}\",\"version\":1}}\nEOF\n",
+            target.display()
+        ),
+    );
+    run_call(&host, &ws, cargo_build(&target, "debug"), &["build"], 40);
+    let record = fs::read_to_string(ws.join("target")).expect("record");
+    assert_eq!(record, format!("{}\n", target.display()));
+
+    println!("step: a dry run of gc measures the profile folder");
+    host.disk(100 * GIB_IN_KIB, GIB_IN_KIB, 0, &[]);
+    let listed = host.gc(GcRun::DryRun);
+    let prefix = format!("would delete the target folder of workspace {}: ", key('a'));
+    let size = listed
+        .lines()
+        .find_map(|line| line.strip_prefix(prefix.as_str()));
+    assert!(size.is_some_and(|size| size != "0.0 KiB"), "{listed}");
+    assert!(target.join("debug").exists(), "a dry run deletes nothing");
+
+    let _host = check_a_full_disk(host);
+
+    assert!(!target.join("debug").exists(), "the plain build is freed");
+    assert!(target.join("check/CACHEDIR.TAG").exists(), "check/ stays");
+}
+
+/// Of a recorded folder without Cargo's tag, the floor check deletes only
+/// the direct children that are profile folders without the tag, and only
+/// when another direct child has the tag. A profile folder holds a regular
+/// `.cargo-lock` and a unit folder (`.fingerprint/` or `deps/` here); none
+/// of them may be a link. The folder, its sources, and its tagged children
+/// stay.
+#[test]
+fn the_floor_check_deletes_only_the_profile_folders_of_a_folder_cargo_did_not_create() {
+    let host = Host::new();
+    let [
+        profile_only,
+        tagged_only,
+        linked_tagged,
+        linked_profile,
+        one_child,
+        lock_only,
+        linked_lock,
+        linked_units,
+        linked_package,
+        both,
+    ] = ['a', 'b', 'd', 'e', '1', '2', '3', '4', '5', 'f'].map(|digit| {
+        let ws = host.workspace_dir(&key(digit));
+        host.workspace(&key(digit), 5 * DAY);
+        let crates = ws.join("src/crates");
+        fs::create_dir_all(crates.join("app/src")).expect("sources");
+        fs::write(crates.join("app/src/main.rs"), b"fn main() {}\n").expect("source");
+        fs::write(ws.join("target"), format!("{}\n", crates.display())).expect("record");
+        crates
+    });
+    let lock = |folder: &Path| {
+        fs::create_dir_all(folder).expect("profile");
+        fs::write(folder.join(".cargo-lock"), b"").expect("lock");
+    };
+    let profile = |folder: &Path| {
+        lock(folder);
+        fs::create_dir(folder.join(".fingerprint")).expect("units");
+    };
+    let tagged = |folder: &Path| {
+        fs::create_dir_all(folder).expect("target");
+        fs::write(folder.join("CACHEDIR.TAG"), CARGO_TAG).expect("tag");
+    };
+    profile(&profile_only.join("debug"));
+    tagged(&tagged_only.join("check"));
+    profile(&linked_tagged.join("debug"));
+    tagged(&linked_tagged.with_file_name("check"));
+    symlink(
+        linked_tagged.with_file_name("check"),
+        linked_tagged.join("check"),
+    )
+    .expect("link");
+    tagged(&linked_profile.join("check"));
+    profile(&linked_profile.with_file_name("debug"));
+    symlink(
+        linked_profile.with_file_name("debug"),
+        linked_profile.join("debug"),
+    )
+    .expect("link");
+    tagged(&one_child.join("check"));
+    profile(&one_child.join("check"));
+    for crates in [&lock_only, &linked_lock, &linked_units, &linked_package] {
+        tagged(&crates.join("check"));
+    }
+    lock(&lock_only.join("debug"));
+    fs::create_dir_all(linked_lock.join("debug/.fingerprint")).expect("units");
+    fs::write(linked_lock.join("lock"), b"").expect("lock");
+    symlink(
+        linked_lock.join("lock"),
+        linked_lock.join("debug/.cargo-lock"),
+    )
+    .expect("link");
+    lock(&linked_units.join("debug"));
+    fs::create_dir(linked_units.join("units")).expect("units");
+    symlink(
+        linked_units.join("units"),
+        linked_units.join("debug/.fingerprint"),
+    )
+    .expect("link");
+    lock(&linked_package.join("debug"));
+    fs::create_dir_all(linked_package.join("debug/build")).expect("build");
+    fs::create_dir_all(linked_package.join("package/1111111111111111/fingerprint")).expect("unit");
+    symlink(
+        linked_package.join("package"),
+        linked_package.join("debug/build/app"),
+    )
+    .expect("link");
+    profile(&both.join("debug"));
+    lock(&both.join("release"));
+    fs::create_dir(both.join("release/deps")).expect("units");
+    tagged(&both.join("check"));
+    fs::write(both.join("README"), b"notes\n").expect("file");
+
+    let _host = check_a_full_disk(host);
+
+    for crates in [
+        &profile_only,
+        &tagged_only,
+        &linked_tagged,
+        &linked_profile,
+        &one_child,
+        &lock_only,
+        &linked_lock,
+        &linked_units,
+        &linked_package,
+        &both,
+    ] {
+        assert!(crates.join("app/src/main.rs").exists(), "{crates:?}");
+    }
+    assert!(
+        profile_only.join("debug/.cargo-lock").exists(),
+        "a profile folder without a tagged child"
+    );
+    assert!(
+        linked_tagged.join("debug/.cargo-lock").exists(),
+        "a tagged child that is a link"
+    );
+    assert!(
+        linked_profile.join("debug").is_symlink(),
+        "a profile folder that is a link"
+    );
+    assert!(
+        linked_profile
+            .with_file_name("debug")
+            .join(".cargo-lock")
+            .exists(),
+        "the folder behind the link"
+    );
+    assert!(
+        one_child.join("check/.cargo-lock").exists(),
+        "one tagged child with a lock of its own"
+    );
+    assert!(
+        lock_only.join("debug/.cargo-lock").exists(),
+        "a lock without a unit folder"
+    );
+    assert!(
+        linked_lock.join("debug/.fingerprint").exists(),
+        "a lock that is a link"
+    );
+    assert!(
+        linked_units.join("debug/.cargo-lock").exists(),
+        "a unit folder that is a link"
+    );
+    assert!(
+        linked_package.join("debug/.cargo-lock").exists(),
+        "a package folder of build/ that is a link"
+    );
+    assert!(
+        !both.join("debug").exists(),
+        "a profile folder with .fingerprint/"
+    );
+    assert!(
+        !both.join("release").exists(),
+        "a profile folder with deps/"
+    );
+    assert!(both.join("check/CACHEDIR.TAG").exists(), "the tagged child");
+    assert!(both.join("README").exists(), "other files");
 }
 
 /// Runs a floor check from another workspace on a disk that stays below
