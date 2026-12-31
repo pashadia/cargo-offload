@@ -13,7 +13,8 @@
 //! `unshare` (no user namespace), `propagation` (`unshare` works only
 //! without the mount propagation change, the Ubuntu 24.04 pattern),
 //! `mount` (every mount), `overlay` (only overlay mounts, as before Linux
-//! 5.11), `mktemp`, or `map-user`.
+//! 5.11), `make-private` (only a change to a private mount, as on a hidden
+//! mount), `mktemp`, or `map-user`.
 
 use std::{
     collections::BTreeSet,
@@ -149,6 +150,7 @@ FAKE_NS=1 exec "$@"
 refuse=$(cat '{refuse}' 2>/dev/null || :)
 [ "$refuse" != mount ] || exit 32
 [ "$refuse $1 $2" != "overlay -t overlay" ] || exit 32
+[ "$refuse $1" != "make-private --make-private" ] || exit 32
 for target; do :; done
 if [ "$1 $2" = "-t tmpfs" ]; then
   {rm} -rf -- "$target"
@@ -301,15 +303,23 @@ exec {real} -d '{vartmp}'/cargo-offload.XXXXXXXX
     /// Runs `script` as [`Host::run`] does, with the namespace setup
     /// mirroring the folder `mirror` in place of `/`.
     fn run_mirroring(&self, script: &RemoteScript, mirror: &Path) -> (Status, String, ExitStatus) {
-        let product = "\nmirror=/\n";
-        assert_eq!(
-            script.as_str().matches(product).count(),
-            1,
-            "the setup mirrors `/`"
-        );
-        let text = script
-            .as_str()
-            .replace(product, &format!("\nmirror={}\n", mirror.display()));
+        self.run_replacing(
+            script,
+            "\nmirror=/\n",
+            &format!("\nmirror={}\n", mirror.display()),
+        )
+    }
+
+    /// Runs `script` as [`Host::run`] does, with its one line `line`
+    /// replaced by `by`.
+    fn run_replacing(
+        &self,
+        script: &RemoteScript,
+        line: &str,
+        by: &str,
+    ) -> (Status, String, ExitStatus) {
+        assert_eq!(script.as_str().matches(line).count(), 1, "{line}");
+        let text = script.as_str().replace(line, by);
         self.run_prefix(format!("{}\n{text}", text.len()).as_bytes())
     }
 
@@ -600,6 +610,58 @@ fn the_namespace_creates_entries_only_in_its_own_mounts() {
     );
 }
 
+/// The setup's namespace is a slave of the host, which keeps an unbindable
+/// mount unbindable: a recursive bind would fail on it or leave it out. The
+/// setup makes it private before the binds, and leaves the others alone.
+#[test]
+fn the_setup_makes_unbindable_mounts_private_before_the_binds() {
+    // `\040` is the escaped blank of the mount table.
+    let visible = "36 25 0:32 / /some\\040place rw,relatime unbindable - tmpfs t rw\n\
+                   37 25 0:33 / /other rw,relatime shared:5 - tmpfs t rw\n";
+    let hidden = format!("{visible}38 25 0:34 / /some\\040place rw,relatime - tmpfs t rw\n");
+    // A refused change leaves the namespace in use only for a mount that a
+    // later one hides; on a visible mount it refuses the namespace.
+    for (refused, table, method) in [
+        ("", visible, PathMethod::Namespace),
+        ("make-private", hidden.as_str(), PathMethod::Namespace),
+        (
+            "make-private",
+            visible,
+            PathMethod::Direct(NamespaceRefusal::Mount),
+        ),
+    ] {
+        println!("refused: {refused:?}, table:\n{table}");
+        let host = Host::new();
+        host.refuse(refused);
+        let cargo_home = host.path("host/missing/.cargo");
+        let mountinfo = host.path("ctl/mountinfo");
+        fs::write(&mountinfo, table).expect("mount table");
+        let result = host.run_replacing(
+            &host.script(&cargo_home, PRINT),
+            "\nmounts=$(cat /proc/self/mountinfo)\n",
+            &format!("\nmounts=$(cat {})\n", path_str(&mountinfo)),
+        );
+        if method != PathMethod::Namespace {
+            assert_eq!(result.0, Status::Ready(Some(method)));
+            continue;
+        }
+        host.assert_printed_in_namespace(&cargo_home, result);
+
+        let log = host.log();
+        let private: Vec<&String> = log
+            .iter()
+            .filter(|line| line.starts_with("mount --make-private"))
+            .collect();
+        // Once in the probe and once in the run.
+        assert_eq!(private, ["mount --make-private /some place"; 2], "{log:#?}");
+        let position = |prefix: &str| log.iter().position(|line| line.starts_with(prefix));
+        assert!(
+            position("mount --make-private") < position("mount --rbind"),
+            "{log:#?}"
+        );
+    }
+}
+
 /// Plain mode shows the selected remote rustup home at the local path and
 /// puts the toolchain bin below that mirror first on `PATH`.
 #[test]
@@ -855,12 +917,10 @@ fn the_report_maps_the_target_folder_of_the_namespace_to_the_remote_work_tree() 
     );
 }
 
-/// FUSE mounts need `CAP_SYS_ADMIN` in the user namespace that owns the
-/// mount namespace, which the plain return to the remote user loses: mounts
-/// of `fusermount3` then fail with `EPERM` (D-065). This test uses the real
-/// namespaces of the host, and does nothing where the host refuses them.
-#[test]
-fn a_command_in_the_namespace_can_mount_and_is_still_the_remote_user() {
+/// A host whose real namespace tools replace the fakes, and the remote user
+/// ID. None, after saying why, where the host refuses user namespaces or the
+/// user is root.
+fn real_namespace_host() -> Option<(Host, String)> {
     let allowed = Command::new("unshare")
         .args(["--map-root-user", "--mount", "true"])
         .status()
@@ -874,7 +934,7 @@ fn a_command_in_the_namespace_can_mount_and_is_still_the_remote_user() {
     // Root keeps every capability through `exec`, so it has no such limit.
     if !allowed || uid.trim() == "0" {
         eprintln!("skipped: this host refuses user namespaces, or the user is root");
-        return;
+        return None;
     }
     let host = Host::new();
     for fake in [
@@ -889,6 +949,18 @@ fn a_command_in_the_namespace_can_mount_and_is_still_the_remote_user() {
     ] {
         fs::remove_file(host.path("bin").join(fake)).expect("remove fake");
     }
+    Some((host, uid))
+}
+
+/// FUSE mounts need `CAP_SYS_ADMIN` in the user namespace that owns the
+/// mount namespace, which the plain return to the remote user loses: mounts
+/// of `fusermount3` then fail with `EPERM` (D-065). This test uses the real
+/// namespaces of the host, and does nothing where the host refuses them.
+#[test]
+fn a_command_in_the_namespace_can_mount_and_is_still_the_remote_user() {
+    let Some((host, uid)) = real_namespace_host() else {
+        return;
+    };
     let script = host.script(
         &host.path("host/cargo"),
         "id -u; grep -E '^Cap(Eff|Amb):' /proc/self/status; \
@@ -905,6 +977,33 @@ fn a_command_in_the_namespace_can_mount_and_is_still_the_remote_user() {
         format!("{uid}CapEff:\t0000000000200000\nCapAmb:\t0000000000200000\ndenied\n")
     );
     assert!(exit.success(), "{exit}");
+}
+
+/// A namespace that a test makes from the command's as a slave must let go of
+/// a mount that is unmounted in the command's. With private mounts there, it
+/// kept a private copy, and the lazy unmount of a FUSE mount waited until that
+/// namespace ended. So the copy's root has a master. This checks the
+/// propagation and not an unmount itself: a mount in the command's namespace
+/// needs `CAP_SYS_ADMIN` there, which the command lacks when `fusermount3`
+/// has its own (D-065), or a FUSE server.
+#[test]
+fn a_namespace_that_a_command_makes_as_a_slave_follows_its_unmounts() {
+    let Some((host, _)) = real_namespace_host() else {
+        return;
+    };
+    // Not the last command, which the shell would run in its own place: the
+    // command's namespace would end with it, and the copy lose its master.
+    let script = host.script(
+        &host.path("host/cargo"),
+        "unshare --user --map-root-user --mount --propagation slave \
+         grep ' / / ' /proc/self/mountinfo; exit",
+    );
+
+    let (status, rest, exit) = host.run(&script);
+
+    assert_eq!(status, Status::Ready(Some(PathMethod::Namespace)));
+    assert!(exit.success(), "{exit}");
+    assert!(rest.contains(" master:"), "{rest}");
 }
 
 /// Runs a command in the namespace of a host whose `fusermount3` has the file
