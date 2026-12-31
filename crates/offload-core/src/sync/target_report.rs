@@ -374,10 +374,12 @@ rm -f -- "$ws/metadata" "$ws/cargo-stderr" "$ws/metadata-repeated"
 
 /// Records the target folder `$t` in `$ws/target`, by a rename, so a full
 /// disk leaves the earlier record and never an empty one, but only a folder
-/// that Cargo made (`is_cargo_target`): a call that failed before Cargo
-/// created the folder, for example with `--target-dir` naming a source
-/// folder, records nothing, and the housekeeping never deletes that folder.
-const RECORD_TARGET: &str = r#"  if is_cargo_target "$t"; then
+/// that Cargo made or built in (`cargo_parts`). A call that failed before
+/// Cargo created the folder, for example with `--target-dir` naming a
+/// source folder, records nothing when that folder has neither Cargo's tag
+/// nor a tagged child next to a profile folder. Of a recorded folder
+/// without the tag, the housekeeping deletes only those profile folders.
+const RECORD_TARGET: &str = r#"  if cargo_parts "$t" true; then
     if printf '%s\n' "$t" >"$ws/target.new"; then mv -f -- "$ws/target.new" "$ws/target"; \
     else rm -f -- "$ws/target.new"; fi
   fi

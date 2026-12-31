@@ -787,12 +787,25 @@ enum TagCase {
     Text(&'static str),
     /// A link to a file with Cargo's tag.
     LinkedTag,
-    /// The folder itself is a link to a folder with Cargo's tag.
+    /// The folder itself is a link to a folder with Cargo's tag, a tagged
+    /// child, and a profile folder.
     LinkedFolder,
+    /// No tag, but a child with Cargo's tag and a profile folder.
+    TaggedChildAndProfile,
+}
+
+/// Gives `folder` a child `check` with Cargo's tag and a profile folder
+/// `debug`, as a plain build after `--target-dir <folder>/check` leaves it.
+fn tagged_child_and_profile(folder: &Path) {
+    fs::create_dir_all(folder.join("check")).expect("check");
+    fs::write(folder.join("check/CACHEDIR.TAG"), CARGO_TAG).expect("tag");
+    stamped(&folder.join("debug/.cargo-lock"), OLD);
+    fs::create_dir(folder.join("debug/.fingerprint")).expect("units");
 }
 
 /// Only a folder that Cargo made, with its `CACHEDIR.TAG` and the
-/// signature, replaces the record of the target folder. A call that failed
+/// signature, or a folder, not a link, with such a child and a profile
+/// folder, replaces the record of the target folder. A call that failed
 /// before Cargo wrote into the folder, such as one with `--target-dir`
 /// naming a source folder, leaves the earlier record, so the housekeeping
 /// never takes that folder for a target.
@@ -813,6 +826,11 @@ fn only_a_folder_that_cargo_made_is_recorded() {
             false,
         ),
         ("the tag of Cargo", TagCase::Text(CARGO_TAG), true),
+        (
+            "a tagged child and a profile folder",
+            TagCase::TaggedChildAndProfile,
+            true,
+        ),
     ] {
         println!("step: {name}");
         let temp = TempDir::new().expect("temp dir");
@@ -830,9 +848,11 @@ fn only_a_folder_that_cargo_made_is_recorded() {
                 let real = root.join("real");
                 stamped(&real.join("app/src/main.rs"), OLD);
                 fs::write(real.join("CACHEDIR.TAG"), CARGO_TAG).expect("tag");
+                tagged_child_and_profile(&real);
                 fs::remove_dir_all(&crates).expect("sources");
                 symlink(&real, &crates).expect("link");
             }
+            TagCase::TaggedChildAndProfile => tagged_child_and_profile(&crates),
         }
         fs::create_dir(root.join("ws")).expect("workspace");
         fs::write(root.join("ws/target"), earlier).expect("earlier record");
@@ -879,4 +899,28 @@ fn a_killed_wrapper_subshell_fails_with_one() {
         RemoteRsync::Present,
         1,
     );
+}
+
+/// The command does not inherit descriptor 5, the pipe that brings its
+/// exit code to the wrapper: a process that the command leaves running,
+/// such as a server it starts, would hold the pipe open, and the call
+/// would wait for that process to end.
+#[test]
+fn the_command_does_not_inherit_the_pipe_of_its_exit_code() {
+    let temp = TempDir::new().expect("temp dir");
+    let root = fs::canonicalize(temp.path()).expect("canonical");
+    let target = root.join("target");
+    let probe = ScriptCommand::new(word("sh")).arg(word("-c")).arg(word(
+        "if [ -e /proc/$$/fd/5 ]; then echo inherited; else echo closed; fi",
+    ));
+
+    let (before, _) = run(
+        &root,
+        probe,
+        TargetArgs::default(),
+        &Metadata::Target(&target),
+        RemoteRsync::Present,
+    );
+
+    assert_eq!(before, "cargo-offload ready\nclosed\n");
 }
