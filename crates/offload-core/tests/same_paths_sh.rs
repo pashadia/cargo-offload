@@ -30,7 +30,7 @@ use std::{
 use offload_core::{
     BOOTSTRAP_COMMAND, CallTime, CargoTarget, ClientId, ManifestScope, NamespaceRefusal,
     PathMethod, ProfileDir, RemoteScript, ReportMarker, SamePaths, ScriptBuilder, ScriptCommand,
-    ShellWord, Status, TargetArgs, TargetReport, TargetReportStep, WorktreeKey,
+    ShellWord, Status, TargetArgs, TargetRecordStep, TargetReport, TargetReportStep, WorktreeKey,
 };
 use tempfile::TempDir;
 
@@ -853,6 +853,44 @@ fn the_report_maps_the_target_folder_of_the_namespace_to_the_remote_work_tree() 
         report.profiles(),
         [ProfileDir::parse("debug").expect("profile")]
     );
+}
+
+/// A call whose target stays on the host runs in the namespace too: the
+/// record maps the target folder that Cargo names below the local worktree
+/// to the remote work tree, as the report does.
+#[test]
+fn the_record_maps_the_target_folder_of_the_namespace_to_the_remote_work_tree() {
+    let host = Host::new();
+    let named = host.path("local/project/target");
+    executable(
+        &host.path("bin/cargo"),
+        &format!(
+            "[ \"$1\" = metadata ] || exit 64\n\
+             printf '%s\\n' '{{\"resolve\":null,\"target_directory\":\"{}\"}}'\n",
+            named.display()
+        ),
+    );
+    let target = host.remote_src().join("target");
+    fs::create_dir_all(&target).expect("target folder");
+    // Spelled out, so a wrong constant in the crate fails the test.
+    fs::write(
+        target.join("CACHEDIR.TAG"),
+        "Signature: 8a477f597d28d172789f06886806bc55\n",
+    )
+    .expect("tag");
+    let tree = ShellWord::home_path(&format!("{}/src", host.workspace())).expect("home path");
+    let script = host
+        .builder(&host.path("host/.cargo"), &[], "echo built")
+        .target_record(TargetRecordStep::new(tree, TargetArgs::default()))
+        .build();
+
+    let (status, rest, exit) = host.run(&script);
+
+    assert_eq!(status, Status::Ready(Some(PathMethod::Namespace)));
+    assert_eq!((rest.as_str(), exit.code()), ("built\n", Some(0)));
+    let record = fs::read_to_string(host.remote_src().with_file_name("target")).expect("record");
+    let physical = fs::canonicalize(&target).expect("target folder");
+    assert_eq!(record, format!("{}\n", physical.display()));
 }
 
 /// FUSE mounts need `CAP_SYS_ADMIN` in the user namespace that owns the

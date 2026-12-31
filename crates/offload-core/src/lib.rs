@@ -64,9 +64,10 @@ pub use sync::{
     CargoTarget, CheckLane, CommitId, CommitIdError, CopySet, DocFolder, EnvDifference, FileTimes,
     FingerprintJsonError, HASHED_OUTPUT_FOLDERS, LaneCandidate, LaneEnv, MARKER_NONCE_LEN,
     MbxTargetSettings, ObjectFormat, OutsideTree, ProfileDir, RemoteRsync, RemoteTime,
-    ReportListing, ReportMarker, RunInfo, SourceSync, SyncPlan, TargetArgs, TargetReport,
-    TargetReportError, TargetReportStep, TargetUnit, TimeScope, WrittenUnit, output_name_hashes,
-    program_rules, record_cargo_run, subcommand_at, touch_stamp, unit_call_times,
+    ReportListing, ReportMarker, RunInfo, SourceSync, SyncPlan, TargetArgs, TargetRecordStep,
+    TargetReport, TargetReportError, TargetReportStep, TargetUnit, TimeScope, WrittenUnit,
+    output_name_hashes, program_rules, record_cargo_run, subcommand_at, touch_stamp,
+    unit_call_times,
 };
 pub use transport::{
     AgentKeys, BOOTSTRAP_COMMAND, CargoBuildEnv, CargoBuildEnvError, ControlDir, ControlDirError,

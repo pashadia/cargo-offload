@@ -36,7 +36,7 @@ use offload_core::{
     CallTime, CargoBuildEnv, CargoTarget, ClientId, ConfigSettings, Housekeeping, MARKER_NONCE_LEN,
     ManifestScope, NixSteps, PathMethod, PlainSteps, ProgressWidth, RemoteScript, Repair,
     ReportListing, ReportMarker, RepositoryKey, ScriptCommand, ScriptStep, ShellWord, SourceSync,
-    TargetArgs, TargetReport, TargetReportStep, WorktreeKey,
+    TargetArgs, TargetRecordStep, TargetReport, TargetReportStep, WorktreeKey,
     dashboard::{Phase, Transfer},
     record_cargo_run, subcommand_at, with_compiler_cache,
 };
@@ -403,8 +403,9 @@ enum TargetPlan {
         synced_through: Option<CallTime>,
     },
     /// The remote host has another system, so the target stays there
-    /// (D-025).
-    StaysRemote,
+    /// (D-025). On a Linux host, the script still records the target
+    /// folder in the workspace, so the cleanups of the host find it.
+    StaysRemote { record: bool },
 }
 
 impl CargoCommand {
@@ -628,7 +629,11 @@ impl CargoCommand {
                 },
             }
         } else {
-            TargetPlan::StaysRemote
+            // The record reads `cargo metadata` through `/proc`, as the
+            // report of a Linux host does.
+            TargetPlan::StaysRemote {
+                record: system.as_str().ends_with("-linux"),
+            }
         };
         // The snapshot runs while the dev shell is evaluated or looked up.
         let (mut sync, mut env) = thread::scope(|scope| {
@@ -758,7 +763,7 @@ impl CargoCommand {
             SyncEvent::Transferred(done) => publisher.transfer_done(done),
         };
         match target {
-            TargetPlan::StaysRemote => {
+            TargetPlan::StaysRemote { .. } => {
                 eprintln!(
                     "cargo-offload: {host} builds for {}, this machine is {}: the target stays \
                      on {host}",
@@ -965,7 +970,16 @@ impl CargoCommand {
                 ManifestScope::None,
                 ReportListing::Folders,
             ),
-            TargetPlan::StaysRemote => return builder.build(),
+            TargetPlan::StaysRemote { record: false } => return builder.build(),
+            TargetPlan::StaysRemote { record: true } => {
+                return builder
+                    .target_record(TargetRecordStep::new(
+                        ShellWord::home_path(&self.remote_tree)
+                            .expect("a relative path under REMOTE_ROOT holds no NUL byte"),
+                        self.target_args.clone(),
+                    ))
+                    .build();
+            }
         };
         builder
             .target_report(

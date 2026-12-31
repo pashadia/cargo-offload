@@ -37,6 +37,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Record the target folder on a Linux host also when the target stays there because the client has another system, such as a macOS client. The free-space floor, `cargo offload gc`, and other cleanups of the host found no target of such a workspace.
 - Rename the binary to `cargo-offload` and run it as `cargo offload`.
 - Replace the old subcommands with pass-through Cargo commands. For example, `offload build --release` becomes `cargo offload --host <host> build --release`.
 - Take the host from `--host` before the Cargo subcommand or from `CARGO_OFFLOAD_HOST`. Pass host names, `user@host`, and aliases from `~/.ssh/config` directly to `ssh`.

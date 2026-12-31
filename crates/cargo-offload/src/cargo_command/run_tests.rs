@@ -255,7 +255,8 @@ exec "$@"
         //
         // A build logs the derivation hash of its dev shell, its folder, and
         // its arguments. With `block-<hash>`, it blocks until a signal ends
-        // it. It writes each unit of the control file `units` (`<unit
+        // it. With `tag`, it writes Cargo's `CACHEDIR.TAG` into a target
+        // folder that it creates. It writes each unit of the control file `units` (`<unit
         // folder> <content>` per line) in the build-dir layout of the target
         // folder. The script maps the units to calls by the change time of
         // their files, which the clock gives in the order of the writes, and
@@ -289,6 +290,9 @@ printf 'cargo %s %s %s\n' "$h" "$(pwd -P)" "$*" >>'{log}'
 if [ -e '{ctl}'/block-"$h" ]; then
   printf 'blocked\n' >'{events}'
   read -r _ <'{never}' || exit 1
+fi
+if [ -e '{ctl}'/tag ] && [ ! -d "$t" ]; then
+  mkdir -p "$t" && printf 'Signature: 8a477f597d28d172789f06886806bc55\n' >"$t/CACHEDIR.TAG"
 fi
 if [ -f '{ctl}'/units ]; then
   while read -r unit content; do
@@ -432,6 +436,17 @@ fi
         publisher: &Publisher,
         prompt: &mut RustupPrompt<impl BufRead, impl Write>,
     ) -> (Result<u8, CargoError>, String) {
+        self.run_on(command, publisher, prompt, &system())
+    }
+
+    /// [`Fixture::run_asked`] with a host of the system `remote`.
+    fn run_on(
+        &self,
+        command: &CargoCommand,
+        publisher: &Publisher,
+        prompt: &mut RustupPrompt<impl BufRead, impl Write>,
+        remote: &NixSystem,
+    ) -> (Result<u8, CargoError>, String) {
         let nix = NixCli::with_program(self.path("lnix").into_os_string());
         let mut output = Vec::new();
         let result = command.run(
@@ -440,7 +455,7 @@ fi
                 nix: &nix,
                 state: &self.state(),
                 methods: &PathMethods::new(&self.path("state")),
-                system: &system(),
+                system: remote,
             },
             &mut CallOutput {
                 output: &mut output,
@@ -1462,6 +1477,8 @@ fn a_managed_target_link_of_the_remote_work_tree_becomes_a_plain_folder() {
 #[test]
 fn another_remote_system_keeps_the_target_remote() {
     let (fixture, _fifos) = Fixture::building_the_library();
+    // The record names only a folder that Cargo made.
+    fixture.control("tag", "");
     let darwin = NixSystem::parse("aarch64-darwin").expect("system");
     let command = fixture
         .command_on(&fixture.user(), &[OsString::from("build")], darwin)
@@ -1476,6 +1493,47 @@ fn another_remote_system_keeps_the_target_remote() {
         "Cargo built remotely"
     );
     assert!(!fixture.local_target().exists(), "the target stays remote");
+    let record = fixture
+        .remote_src()
+        .parent()
+        .expect("the work tree lies in its workspace")
+        .join("target");
+    let remote_target = fs::canonicalize(fixture.remote_src().join("target")).expect("target");
+    assert_eq!(
+        fs::read_to_string(&record).expect("the Linux host records the target folder"),
+        format!("{}\n", remote_target.display()),
+        "the record names the folder as a same-system call does"
+    );
+    assert!(
+        fs::read_dir(fixture.remote_calls()).is_err(),
+        "a target that stays remote gets no call marker"
+    );
+}
+
+/// The record step reads `cargo metadata` through `/proc`, which a host of
+/// another system than Linux lacks: without it, the step would lose the
+/// exit code of Cargo there.
+#[test]
+fn a_host_that_is_not_linux_gets_no_target_record() {
+    let (fixture, _fifos) = Fixture::building_the_library();
+    let command = fixture
+        .command_on(&fixture.user(), &[OsString::from("build")], system())
+        .expect("command");
+    let darwin = NixSystem::parse("aarch64-darwin").expect("system");
+    let mut prompt = RustupPrompt::new(Terminal::Absent, io::empty(), io::sink());
+
+    let (result, output) = fixture.run_on(&command, &Publisher::disabled(), &mut prompt, &darwin);
+
+    assert_eq!(result.expect("call"), 0, "{output}");
+    let record = fixture
+        .remote_src()
+        .parent()
+        .expect("the work tree lies in its workspace")
+        .join("target");
+    assert!(
+        !record.exists(),
+        "a host without `/proc` gets no record step"
+    );
 }
 
 #[test]

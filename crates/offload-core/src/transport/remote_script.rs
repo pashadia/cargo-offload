@@ -18,7 +18,7 @@ use super::status::{Repair, Status};
 use crate::{
     QuoteError, SamePaths, ShellWord,
     limits::{WATCHDOG_QUIET_TICKS, WATCHDOG_TICK},
-    sync::{ReportMarker, TargetReportStep},
+    sync::{ReportMarker, TargetRecordStep, TargetReportStep},
 };
 
 /// The command line of every remote script call.
@@ -910,6 +910,7 @@ pub struct ScriptBuilder {
     cargo_build_env: CargoBuildEnv,
     watchdog_tick: ScriptCommand,
     target_report: Option<TargetReportStep>,
+    target_record: Option<TargetRecordStep>,
     source_apply: Option<SourceApply>,
     after_command: Vec<ScriptStep>,
     subcommand: Option<ShellWord>,
@@ -1009,6 +1010,15 @@ impl ScriptBuilder {
     /// command.
     pub fn target_report(mut self, step: TargetReportStep) -> Self {
         self.target_report = Some(step);
+        self
+    }
+
+    /// Records the target folder of the command in `$ws/target` after it
+    /// exits, whatever its exit code, without a report: for a call whose
+    /// target stays on the host. A [`ScriptBuilder::target_report`] records
+    /// it too and takes the place of this step.
+    pub fn target_record(mut self, step: TargetRecordStep) -> Self {
+        self.target_record = Some(step);
         self
     }
 
@@ -1176,12 +1186,16 @@ impl ScriptBuilder {
         // Run the command with its watcher and watchdog, and exit with its
         // exit code. The script waits for the watchdog, which waits for its
         // tick, so no process outlives the call.
-        let command = match &self.target_report {
-            Some(report) => {
+        let command = match (&self.target_report, &self.target_record) {
+            (Some(report), _) => {
                 report.push_call_start(&mut text);
                 report.command(&self.command)
             }
-            None => self.command.clone(),
+            (None, Some(record)) => {
+                record.push_call_start(&mut text);
+                record.command(&self.command)
+            }
+            (None, None) => self.command.clone(),
         };
         text.push_str("exec 3<&0\n");
         let redirects = " </dev/null 9>&-";
@@ -1216,12 +1230,14 @@ impl ScriptBuilder {
             "exec 3<&-\nset +e\nwait \"$c\"\nrc=$?\n\
              kill \"$w\" 2>/dev/null\nkill -s USR1 \"$d\" 2>/dev/null\nwait \"$d\"\n",
         );
-        if let Some(report) = &self.target_report {
-            let namespace_worktree = self
-                .same_paths
-                .as_ref()
-                .and_then(SamePaths::namespace_worktree);
-            report.push_report(&mut text, namespace_worktree);
+        let namespace_worktree = self
+            .same_paths
+            .as_ref()
+            .and_then(SamePaths::namespace_worktree);
+        match (&self.target_report, &self.target_record) {
+            (Some(report), _) => report.push_report(&mut text, namespace_worktree),
+            (None, Some(record)) => record.push_record(&mut text, namespace_worktree),
+            (None, None) => {}
         }
         push_steps(&mut text, &self.after_command, " >/dev/null 9>&-");
         text.push_str("exit \"$rc\"\n");
@@ -1322,6 +1338,7 @@ impl RemoteScript {
             watchdog_tick: ScriptCommand::new(ShellWord::quote("sleep").expect("no NUL byte"))
                 .arg(ShellWord::quote(&WATCHDOG_TICK.as_secs().to_string()).expect("no NUL byte")),
             target_report: None,
+            target_record: None,
             source_apply: None,
             after_command: Vec::new(),
             subcommand: None,

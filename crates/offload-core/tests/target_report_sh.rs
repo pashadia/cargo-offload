@@ -28,8 +28,8 @@ use std::{
 
 use offload_core::{
     BOOTSTRAP_COMMAND, CallTime, CargoTarget, DocFolder, ManifestScope, ProfileDir, RemoteRsync,
-    RemoteScript, ReportMarker, ScriptCommand, ShellWord, TargetArgs, TargetReport,
-    TargetReportStep, touch_stamp,
+    RemoteScript, ReportMarker, ScriptCommand, ShellWord, TargetArgs, TargetRecordStep,
+    TargetReport, TargetReportStep, touch_stamp,
 };
 use tempfile::TempDir;
 
@@ -878,5 +878,202 @@ fn a_killed_wrapper_subshell_fails_with_one() {
         &Metadata::Target(&target),
         RemoteRsync::Present,
         1,
+    );
+}
+
+/// Runs `command` in the work tree `root` with the target record of a
+/// command with `args` and no report, checks that the script exits with
+/// `code` and removes its captures, and returns its output.
+fn run_record(
+    root: &Path,
+    command: ScriptCommand,
+    args: TargetArgs,
+    metadata: &Metadata<'_>,
+    code: i32,
+) -> String {
+    let script = RemoteScript::builder(path_word(&root.join("ws")), path_word(root), command)
+        .target_record(TargetRecordStep::new(path_word(root), args))
+        .build();
+    assert_eq!(script.report_marker(), None);
+    let tools = root.join("bin-rsync");
+    if !tools.exists() {
+        tool_dir(root, RemoteRsync::Present);
+    }
+    fake_cargo(&tools, metadata);
+    let mut child = Command::new("sh")
+        .arg("-c")
+        .arg(BOOTSTRAP_COMMAND)
+        .env("PATH", tools)
+        .current_dir(root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .expect("sh runs");
+    let group = ProcessGroup::new(&child);
+    let mut stdin = child.stdin.take().expect("piped");
+    stdin
+        .write_all(&script.stdin_prefix())
+        .expect("write script");
+    let output = child.wait_with_output().expect("wait");
+    group.disarm();
+    drop(stdin);
+    assert_eq!(output.status.code(), Some(code), "{output:?}");
+    for capture in [
+        "metadata",
+        "cargo-stderr",
+        "cargo-status",
+        "metadata-repeated",
+    ] {
+        assert!(!root.join("ws").join(capture).exists(), "{capture}");
+    }
+    assert!(!root.join("ws/calls").exists(), "no call marker");
+    String::from_utf8(output.stdout).expect("UTF-8")
+}
+
+/// A call whose target stays on the host records the target folder in
+/// `$ws/target` as a report does, from `cargo metadata` or `--target-dir`,
+/// and prints nothing but the output of Cargo. A folder that is missing,
+/// outside the work tree, or without Cargo's tag, or a failed `cargo
+/// metadata`, leaves the record as it was.
+#[test]
+fn a_target_that_stays_remote_is_recorded_without_a_report() {
+    let temp = TempDir::new().expect("temp dir");
+    let root = fs::canonicalize(temp.path()).expect("canonical");
+    let record = |tree: &Path| fs::read_to_string(tree.join("ws/target")).ok();
+    // As Cargo, the stand-in tags a target folder that it creates.
+    let build = |dir: &str, code: u8| {
+        ScriptCommand::new(word("sh"))
+            .arg(word("-c"))
+            .arg(word(&format!(
+                "[ -d {dir} ] || {{ mkdir -p {dir} && printf '%s' \"$1\" >{dir}/CACHEDIR.TAG; }}; \
+                 echo built; exit {code}"
+            )))
+            .arg(word("sh"))
+            .arg(word(CARGO_TAG))
+    };
+
+    println!("step: `cargo metadata` names a folder in the tree, and Cargo fails");
+    let tree = root.join("tree");
+    fs::create_dir(&tree).expect("tree");
+    let target = tree.join("target");
+    let metadata = Metadata::Target(&target);
+    let out = run_record(
+        &tree,
+        build("target", 3),
+        TargetArgs::default(),
+        &metadata,
+        3,
+    );
+    assert_eq!(out, "cargo-offload ready\nbuilt\n", "no report");
+    assert_eq!(record(&tree), Some(format!("{}\n", target.display())));
+
+    println!("step: `--target-dir` names the check lane");
+    let args = TargetArgs::parse("", ["check", "--target-dir", "target/check"]).expect("args");
+    let fails = Metadata::Fails("error: not called");
+    run_record(&tree, build("target/check", 0), args, &fails, 0);
+    assert_eq!(
+        record(&tree),
+        Some(format!("{}\n", target.join("check").display()))
+    );
+
+    println!("step: `cargo metadata` fails, then names a missing or outside folder");
+    let kept = Some(format!("{}\n", target.join("check").display()));
+    let error = Metadata::Fails("error: could not find `Cargo.toml`");
+    run_record(&tree, build("target", 0), TargetArgs::default(), &error, 0);
+    assert_eq!(record(&tree), kept, "the record stays");
+    let missing = tree.join("missing");
+    let metadata = Metadata::Target(&missing);
+    run_record(
+        &tree,
+        build("target", 0),
+        TargetArgs::default(),
+        &metadata,
+        0,
+    );
+    assert_eq!(record(&tree), kept, "the record stays");
+    let outside = root.join("elsewhere");
+    fs::create_dir(&outside).expect("outside");
+    let metadata = Metadata::Target(&outside);
+    run_record(
+        &tree,
+        build("target", 0),
+        TargetArgs::default(),
+        &metadata,
+        0,
+    );
+    assert_eq!(record(&tree), kept, "the record stays");
+
+    println!("step: a failed call names a source folder without Cargo's tag");
+    stamped(&tree.join("crates/app/src/main.rs"), OLD);
+    let (fails, args) = build_with_a_missing_manifest();
+    run_record(&tree, fails, args, &error, 101);
+    assert_eq!(record(&tree), kept, "the record stays");
+}
+
+/// Runs a call whose target stays on the host and whose command fills the
+/// disk of the workspace, and returns the record of the target folder
+/// after it, `None` without a record. `earlier` is the record of an
+/// earlier call. `None` for the whole result when this host gives a user
+/// no mount namespace.
+fn stays_remote_record_after_a_full_disk(earlier: &str) -> Option<Option<String>> {
+    let temp = TempDir::new().expect("temp dir");
+    let root = fs::canonicalize(temp.path()).expect("canonical");
+    let (tree, ws) = (root.join("tree"), root.join("ws"));
+    fs::create_dir_all(tree.join("out")).expect("target");
+    fs::write(tree.join("out/CACHEDIR.TAG"), CARGO_TAG).expect("tag");
+    fs::create_dir(&ws).expect("workspace");
+    let fill = ScriptCommand::new(word("sh"))
+        .arg(word("-c"))
+        .arg(word("cat /dev/zero >\"$1/fill\" 2>/dev/null || :"))
+        .arg(word("sh"))
+        .arg(path_word(&ws));
+    let args = TargetArgs::parse("", ["build", "--target-dir", "out"]).expect("args");
+    let script = RemoteScript::builder(path_word(&ws), path_word(&tree), fill)
+        .target_record(TargetRecordStep::new(path_word(&tree), args))
+        .build();
+    let record = root.join("record");
+    let mut child = Command::new("unshare")
+        .args(["-rm", "sh", "-c", ON_A_SMALL_DISK, "sh"])
+        .args([&ws, &record])
+        .args([BOOTSTRAP_COMMAND, earlier])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .ok()?;
+    let group = ProcessGroup::new(&child);
+    let mut stdin = child.stdin.take().expect("piped");
+    let sent = stdin.write_all(&script.stdin_prefix());
+    let output = child.wait_with_output().expect("wait");
+    group.disarm();
+    drop(stdin);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if output.status.code() == Some(99) || stderr.contains("unshare: ") {
+        return None;
+    }
+    sent.expect("write script");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    Some(fs::read_to_string(record).ok())
+}
+
+/// A disk that is full while a call whose target stays on the host
+/// records its target folder leaves the record of the earlier call, or
+/// none: never an empty or cut one, which names no folder and hides the
+/// target from the housekeeping.
+#[test]
+fn a_full_disk_leaves_the_earlier_record_of_a_target_that_stays_remote() {
+    let Some(first) = stays_remote_record_after_a_full_disk("") else {
+        eprintln!("skipped: no mount namespace for a user on this host");
+        return;
+    };
+    assert_eq!(first, None, "the first call");
+    let later = stays_remote_record_after_a_full_disk("/earlier/target").expect("a namespace");
+    assert_eq!(
+        later.as_deref(),
+        Some("/earlier/target\n"),
+        "the later call"
     );
 }

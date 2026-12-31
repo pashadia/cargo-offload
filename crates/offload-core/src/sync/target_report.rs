@@ -129,17 +129,7 @@ impl TargetReportStep {
     /// sees what the command saw. With `--target-dir`, the command names
     /// the folder itself and runs as it is.
     pub(crate) fn command(&self, command: &ScriptCommand) -> ScriptCommand {
-        if self.args.target_dir().is_some() {
-            return command.clone();
-        }
-        let word = |text: &str| {
-            ShellWord::quote(text).expect("the wrapper and the checked arguments hold no NUL byte")
-        };
-        ScriptCommand::new(word("sh"))
-            .arg(word("-c"))
-            .arg(word(&metadata_wrapper(self.args.metadata_args())))
-            .arg(word("sh"))
-            .args(command.words().iter().cloned())
+        command_with_metadata(&self.args, command)
     }
 
     /// Removes the markers of the calls whose sync finished, creates the
@@ -151,11 +141,12 @@ impl TargetReportStep {
     /// [`metadata_wrapper`]. It runs before Cargo starts.
     ///
     /// `$ws/settled` lists the calls whose units have their T, and
-    /// `$ws/target` names the target folder of the last report. The earlier
-    /// calls get their units from the newest to the oldest, so the units of
-    /// a newer call are recorded before an older call looks for its units
-    /// (see [`push_settle_function`]). The records, not the order of the
-    /// clock, keep these units out of this call.
+    /// `$ws/target` names the recorded target folder: that of the last
+    /// report, or of a later cross-system call ([`TargetRecordStep`]). The
+    /// earlier calls get their units from the newest to the oldest, so the
+    /// units of a newer call are recorded before an older call looks for
+    /// its units (see [`push_settle_function`]). The records, not the order
+    /// of the clock, keep these units out of this call.
     pub(crate) fn push_call_start(&self, text: &mut String) {
         // `calls`, because the script keeps the process ID of Cargo in `c`.
         text.push_str("calls=\"$ws/calls\"\nmkdir -p -- \"$calls\"\n");
@@ -240,34 +231,10 @@ impl TargetReportStep {
                 "printf '\\036cargo-offload target %s\\n' ",
                 nonce.as_str(),
                 "\nif command -v rsync >/dev/null 2>&1; then echo 'rsync yes'; else echo 'rsync no'; fi\n",
-                "rt=$(CDPATH= cd -- ",
-                self.tree.as_str(),
-                " && pwd -P)\nwt=$rt\n",
             ],
         );
-        if let Some(worktree) = namespace_worktree {
-            push_words(
-                text,
-                &[
-                    "if [ \"${paths_method:-}\" = ",
-                    PathMethod::NAMESPACE,
-                    " ]; then wt=",
-                    worktree.as_str(),
-                    "; fi\n",
-                ],
-            );
-        }
-        match self.args.target_dir() {
-            None => text.push_str(REPORT_METADATA_FOLDER),
-            Some(dir) => {
-                // Cargo resolves a relative folder from the folder of the
-                // call, which is below `$wt` as Cargo sees it.
-                let quoted = ShellWord::quote(dir).expect("TargetArgs checked the folder");
-                let tree = if dir.starts_with('/') { "" } else { "\"$wt\"/" };
-                push_words(text, &["td=", tree, quoted.as_str(), "\n"]);
-            }
-        }
-        text.push_str(REPORT_TARGET);
+        push_trees(text, &self.tree, namespace_worktree);
+        push_target_folder(text, &self.args);
         let call = self.call.to_string();
         push_words(
             text,
@@ -294,6 +261,113 @@ impl TargetReportStep {
         push_manifest(text, self.manifest);
         text.push_str(REPORT_UNITS_TAIL);
     }
+}
+
+/// Records the target folder of a call whose target stays on the remote
+/// host, because the host builds for another system (D-025): it writes
+/// `$ws/target` as [`TargetReportStep`] does, from the same `cargo
+/// metadata` or `--target-dir`, so the free-space floor and other cleanups
+/// of the host find the folder. It prints no report, sets no call marker,
+/// and gives no unit a call time: nothing syncs back.
+#[derive(Clone, Debug)]
+pub struct TargetRecordStep {
+    tree: ShellWord,
+    args: TargetArgs,
+}
+
+impl TargetRecordStep {
+    /// The step in the remote work tree `tree`, for a command with `args`.
+    #[must_use]
+    pub const fn new(tree: ShellWord, args: TargetArgs) -> Self {
+        Self { tree, args }
+    }
+
+    /// The command that the script runs: as [`TargetReportStep::command`].
+    pub(crate) fn command(&self, command: &ScriptCommand) -> ScriptCommand {
+        command_with_metadata(&self.args, command)
+    }
+
+    /// Defines `is_cargo_target` for [`RECORD_TARGET`], and without
+    /// `--target-dir` opens descriptor 4 on `$ws/metadata` for
+    /// [`metadata_wrapper`]. It runs before Cargo starts.
+    pub(crate) fn push_call_start(&self, text: &mut String) {
+        push_cargo_target_function(text);
+        if self.args.target_dir().is_none() {
+            text.push_str("exec 4>\"$ws/metadata\"\n");
+        }
+    }
+
+    /// Writes the target folder to `$ws/target` when Cargo made one below
+    /// the remote work tree (`is_cargo_target`), as [`TargetReportStep::push_report`] does, and
+    /// leaves the record as it was otherwise. Its output goes nowhere; a
+    /// failure here does not change the exit code of the script.
+    pub(crate) fn push_record(&self, text: &mut String, namespace_worktree: Option<&ShellWord>) {
+        text.push_str("{\n");
+        push_trees(text, &self.tree, namespace_worktree);
+        push_target_folder(text, &self.args);
+        text.push_str("if [ -n \"$t\" ]; then\n");
+        text.push_str(RECORD_TARGET);
+        text.push_str("fi\n} >/dev/null 2>&1\n");
+    }
+}
+
+/// `command` inside [`metadata_wrapper`] without `--target-dir` in `args`;
+/// with it, the command names the folder itself and runs as it is.
+fn command_with_metadata(args: &TargetArgs, command: &ScriptCommand) -> ScriptCommand {
+    if args.target_dir().is_some() {
+        return command.clone();
+    }
+    let word = |text: &str| {
+        ShellWord::quote(text).expect("the wrapper and the checked arguments hold no NUL byte")
+    };
+    ScriptCommand::new(word("sh"))
+        .arg(word("-c"))
+        .arg(word(&metadata_wrapper(args.metadata_args())))
+        .arg(word("sh"))
+        .args(command.words().iter().cloned())
+}
+
+/// Sets `rt` to the remote work tree `tree` and `wt` to the tree as Cargo
+/// sees it: the local worktree `namespace_worktree` in the namespace,
+/// else `rt`.
+fn push_trees(text: &mut String, tree: &ShellWord, namespace_worktree: Option<&ShellWord>) {
+    push_words(
+        text,
+        &[
+            "rt=$(CDPATH= cd -- ",
+            tree.as_str(),
+            " && pwd -P)\nwt=$rt\n",
+        ],
+    );
+    if let Some(worktree) = namespace_worktree {
+        push_words(
+            text,
+            &[
+                "if [ \"${paths_method:-}\" = ",
+                PathMethod::NAMESPACE,
+                " ]; then wt=",
+                worktree.as_str(),
+                "; fi\n",
+            ],
+        );
+    }
+}
+
+/// Sets `td` to the target folder that `--target-dir` in `args` or `cargo
+/// metadata` named, then prints its report lines and sets `t` with
+/// [`REPORT_TARGET`].
+fn push_target_folder(text: &mut String, args: &TargetArgs) {
+    match args.target_dir() {
+        None => text.push_str(REPORT_METADATA_FOLDER),
+        Some(dir) => {
+            // Cargo resolves a relative folder from the folder of the
+            // call, which is below `$wt` as Cargo sees it.
+            let quoted = ShellWord::quote(dir).expect("TargetArgs checked the folder");
+            let tree = if dir.starts_with('/') { "" } else { "\"$wt\"/" };
+            push_words(text, &["td=", tree, quoted.as_str(), "\n"]);
+        }
+    }
+    text.push_str(REPORT_TARGET);
 }
 
 fn push_words(text: &mut String, words: &[&str]) {
