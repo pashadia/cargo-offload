@@ -202,7 +202,10 @@ impl LocalTarget {
     /// the last target report named (D-040), and the target folder that
     /// mbx names for the workspace of this call, which can still be an
     /// empty link without a tag. A record that holds no relative path of
-    /// plain names counts as none.
+    /// plain names, or names a folder without Cargo's `CACHEDIR.TAG`,
+    /// counts as none: the target sync tags every folder that it copies
+    /// into, and an older client recorded source folders such as `crates`
+    /// that `--target-dir` named.
     pub fn known_folders(&self) -> Result<Vec<PathBuf>, TargetSyncError> {
         let text = read_versioned_state_file(&self.folder_record, FOLDER_RECORD_HEADER).map_err(
             TargetSyncError::record("read the folder record", &self.folder_record),
@@ -220,11 +223,12 @@ impl LocalTarget {
                     .components()
                     .all(|part| matches!(part, Component::Normal(_)))
         };
-        Ok(text
+        let recorded = text
             .map(PathBuf::from)
+            .filter(|folder| plain_names(folder) && is_tagged(&self.worktree.join(folder)));
+        Ok(recorded
             .into_iter()
-            .chain(mbx)
-            .filter(plain_names)
+            .chain(mbx.filter(plain_names))
             .collect())
     }
 
@@ -520,11 +524,13 @@ fn open_target<'a>(
         }
     };
     let profiles = report.profiles();
-    if report.rsync() == RemoteRsync::Missing || profiles.is_empty() {
-        local.record_folder(folder)?;
-        if report.rsync() == RemoteRsync::Missing {
-            return Err(TargetSyncError::RemoteRsyncMissing);
-        }
+    // Only a folder that this copy tags gets recorded. A folder without a
+    // profile folder can be a source folder that `--target-dir` named in a
+    // call that failed before Cargo built.
+    if report.rsync() == RemoteRsync::Missing {
+        return Err(TargetSyncError::RemoteRsyncMissing);
+    }
+    if profiles.is_empty() {
         return Ok(Opened::Empty);
     }
 
