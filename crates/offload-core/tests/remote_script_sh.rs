@@ -3,8 +3,9 @@
 //!
 //! Each call starts in its own process group, as sshd starts a session
 //! without a TTY in its own session, so that `kill -TERM 0` of the script
-//! stays inside the call. No test waits on time: the watchdog ticks come
-//! from a FIFO that the test writes, and every wait is for an event.
+//! stays inside the call. No test waits a fixed time: the watchdog ticks
+//! come from a FIFO that the test writes, and every wait is for an event.
+//! Some of those waits are bounded by [`EVENT_TIMEOUT`].
 
 use std::{
     fs::{self, File, OpenOptions},
@@ -18,6 +19,7 @@ use std::{
     process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio},
     sync::mpsc,
     thread,
+    time::{Duration, Instant},
 };
 
 use offload_core::{
@@ -30,6 +32,11 @@ mod support;
 use support::ProcessGroup;
 
 const SIGTERM: i32 = 15;
+
+/// The bound of a wait for an event that a failure would never send: the
+/// end of a call, and the removal by the detached stop of a call. It is
+/// far above their usual time, a fraction of a second.
+const EVENT_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn word(value: &str) -> ShellWord {
     ShellWord::quote(value).expect("test values have no NUL byte")
@@ -217,13 +224,29 @@ impl Call {
     /// Waits until every holder of standard output has exited, so the long
     /// child is gone too, then returns the exit status of the script. The
     /// group guard disarms only after that, so it cannot hide a child that
-    /// outlived the script from the assertions after it.
-    fn finish(&mut self) -> (String, ExitStatus) {
-        let mut rest = String::new();
-        self.stdout.read_to_string(&mut rest).expect("read stdout");
-        let status = self.child.wait().expect("wait");
-        self.group.take().expect("call is unfinished").disarm();
-        (rest, status)
+    /// outlived the script from the assertions after it. The wait is bounded
+    /// by [`EVENT_TIMEOUT`]; the reader is not joined, so a holder outside
+    /// the group cannot hang the test. Standard input stays open until the
+    /// end, because closing it stops the call.
+    fn finish(self) -> (String, ExitStatus) {
+        let Self {
+            mut child,
+            stdin: _stdin,
+            mut stdout,
+            group,
+        } = self;
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || {
+            let mut rest = String::new();
+            stdout.read_to_string(&mut rest).expect("read stdout");
+            let status = child.wait().expect("wait");
+            let _ = sender.send((rest, status));
+        });
+        let finished = receiver
+            .recv_timeout(EVENT_TIMEOUT)
+            .unwrap_or_else(|_| panic!("the call did not end within {EVENT_TIMEOUT:?}"));
+        group.expect("call is unfinished").disarm();
+        finished
     }
 }
 
@@ -311,7 +334,7 @@ impl EchoCall {
     }
 }
 
-fn assert_stopped_by_sigterm(mut call: Call) {
+fn assert_stopped_by_sigterm(call: Call) {
     println!("step: wait for the end of stdout");
     let (rest, status) = call.finish();
     assert_eq!(rest, "");
@@ -486,7 +509,7 @@ fn two_calls_on_one_workspace_serialize() {
         line_rx.recv().expect("reader sends"),
         "cargo-offload ready\n"
     );
-    let mut second = reader.join().expect("reader thread");
+    let second = reader.join().expect("reader thread");
     let (rest, status) = second.finish();
     assert_eq!((rest.as_str(), status.code()), ("started\n", Some(0)));
 }
@@ -600,7 +623,7 @@ impl SccacheShell {
         let bin = fixture.root.join("fake-bin");
         fs::create_dir(&bin).expect("fake bin");
         let log = fixture.root.join("sccache.log");
-        let removed = fixture.fifo("removed");
+        let removed = fixture.root.join("removed");
         let executable = |name: &str, body: String| {
             let path = bin.join(name);
             fs::write(&path, format!("#!/bin/sh\n{body}")).expect("write fake");
@@ -617,8 +640,8 @@ impl SccacheShell {
         executable(
             "rm",
             format!(
-                "PATH=${{PATH#*:}}\nrm \"$@\"\nfor last; do :; done\n\
-                 printf '%s\\n' \"$last\" >'{}'\n",
+                "PATH=${{PATH#*:}}\nrm \"$@\" || exit $?\nfor last; do :; done\n\
+                 printf '%s\\n' \"$last\" >'{0}.new' && mv -f '{0}.new' '{0}'\n",
                 removed.display()
             ),
         );
@@ -637,19 +660,29 @@ impl SccacheShell {
             .arg(word("SCCACHE_SERVER_UDS=/the/socket/of/the/dev-shell"))
     }
 
-    /// The folder that the detached stop removed, once it did.
+    /// The folder that the detached stop removed, once it did. The fake
+    /// `rm` renames its report into place, so the report is whole once it
+    /// exists; this takes it away for the next call.
     fn removed_folder(&self) -> String {
-        let mut line = String::new();
-        File::open(&self.removed)
-            .and_then(|mut fifo| fifo.read_to_string(&mut line))
-            .expect("read FIFO");
+        let deadline = Instant::now() + EVENT_TIMEOUT;
+        while !self.removed.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "the detached stop removed no folder within {EVENT_TIMEOUT:?}"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        let line = fs::read_to_string(&self.removed).expect("read the report of the fake rm");
+        fs::remove_file(&self.removed).expect("take the report of the fake rm");
         line.trim_end().to_owned()
     }
 }
 
 /// Stands in for Cargo's first compile: the client creates the socket of
-/// the server that it starts.
-const COMPILE: &str = r#"printf '%s\n' "$SCCACHE_SERVER_UDS"; : >"$SCCACHE_SERVER_UDS""#;
+/// the server that it starts. It prints the socket path only after that,
+/// so a test that stops the call once it read the path never stops it
+/// before the socket exists.
+const COMPILE: &str = r#": >"$SCCACHE_SERVER_UDS" && printf '%s\n' "$SCCACHE_SERVER_UDS""#;
 
 /// A compiler cache server that outlived its call kept the `TMPDIR` and the
 /// mount namespace of that call, and failed the next build. So each call has
@@ -689,19 +722,22 @@ fn a_stopped_call_stops_its_compiler_cache_server() {
     let fixture = Fixture::new();
     let shell = SccacheShell::new(&fixture);
     let ticks = fixture.ticks("ticks");
+    // Nothing writes to `never`, so the command runs until it is stopped.
+    let never = fixture.fifo("never");
     let script = fixture
-        .builder(cached(sh(&format!("{COMPILE}; exec sleep.real 1000"), &[])))
+        .builder(cached(sh(
+            &format!(r#"{COMPILE} && read -r _ <"$1" || exit 1"#),
+            &[never.as_path()],
+        )))
         .command_prefix(shell.prefix())
         .watchdog_tick(ticks.command())
         .build();
-    // `sleep` of the fake folder returns at once; this one blocks.
-    std::os::unix::fs::symlink(real_tool("sleep"), shell.bin.join("sleep.real")).expect("link");
 
     let mut call = Call::start(&script);
     assert_eq!(call.read_line(), "cargo-offload ready\n");
     let socket = call.read_line().trim_end().to_owned();
     drop(call.stdin.take());
-    call.finish();
+    assert_stopped_by_sigterm(call);
 
     let folder = shell.removed_folder();
     assert_eq!(Path::new(&socket).parent(), Some(Path::new(&folder)));
@@ -734,17 +770,6 @@ fn a_dev_shell_without_sccache_keeps_its_environment() {
         output,
         "cargo-offload ready\n/the/socket /usr/bin/other-wrapper\n"
     );
-}
-
-fn real_tool(tool: &str) -> String {
-    let output = Command::new("sh")
-        .args(["-c", "command -v \"$1\"", "sh", tool])
-        .output()
-        .expect("sh runs");
-    String::from_utf8(output.stdout)
-        .expect("UTF-8 path")
-        .trim_end()
-        .to_owned()
 }
 
 /// `command` with the compiler cache of a client without local settings.
